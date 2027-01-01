@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from support import CLI
+from support import CLI, TASK, Sandbox, check
 
 from relay.model import Job
 from relay.terminal import badge, clean, next_step, stream
@@ -59,3 +60,62 @@ class Display(unittest.TestCase):
                 self.assertIn("Simulation finished", p.stdout)
                 self.assertNotIn("\x1b", p.stdout)
                 self.assertFalse(marker.exists())
+
+
+class RunOutput(Sandbox):
+    def test_private_trace_and_debug_output(self):
+        token = "PRIVATE-TRACE-CANARY"
+        cmd = check(f"print('{token}')")
+        run = subprocess.run(
+            [sys.executable, "-B", CLI, "--debug", "codex", token, "--check", cmd],
+            cwd=self.repo,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=True,
+        )
+        self.assertIn("codex started", run.stderr)
+        self.assertIn("claude cleanup", run.stderr)
+        self.assertNotIn("DEBUG", run.stdout)
+        raw = self.relay("log", "--json")
+        verbose = self.relay("log", "--verbose")
+        self.assertIn("attempt=", verbose)
+        for output in (self.relay("log"), verbose, raw, run.stderr):
+            for text in (token, "Implementation 1", "empty list", "mean.py", "def mean"):
+                self.assertNotIn(text, output)
+        data = json.loads(raw)
+        self.assertEqual(data["job"], self.state().id)
+        self.assertEqual(data["status"], "APPROVED")
+        self.assertGreater(data["measured_ms"], 0)
+        events = data["events"]
+        self.assertEqual([e["rev"] for e in events], list(range(len(events))))
+        sessions = next(e["sessions"] for e in events if e["kind"] == "connected")
+        self.assertEqual([s["provider"] for s in sessions], ["codex", "claude"])
+        starts = {e["attempt"]: e for e in events if e["kind"] == "dispatch"}
+        self.assertEqual(len(starts), 6)
+        for e in events:
+            if e["kind"] in ("checked", "handoff", "approved"):
+                self.assertEqual(e["action"], starts.pop(e["attempt"])["action"])
+                self.assertGreaterEqual(e["duration_ms"], 0)
+        self.assertFalse(starts)
+
+    def test_status_and_log(self):
+        self.relay("claude", TASK)
+        self.assertEqual(
+            self.calls(), ["claude execute 1", "codex review 1", "claude execute 2", "codex review 2"]
+        )
+        log = self.relay("log")
+        self.assertIn("Approved", log)
+        self.assertNotIn("empty list", log)
+        self.assertIn("empty list", self.relay("chat"))
+        data = json.loads(self.relay("status", "--json"))
+        self.assertIn("unchanged", self.relay("status"))
+        self.assertEqual(data["checkout"], "same")
+        self.assertEqual(data["status"], "APPROVED")
+        self.assertEqual(data["handoffs"], 3)
+        self.assertIsNone(data["outstanding"])
+        self.assertNotIn("session", data)
+        (self.repo / "mean.py").write_text("changed")
+        self.assertIn("changed since approval", self.relay("status"))
+        self.assertEqual(json.loads(self.relay("status", "--json"))["checkout"], "changed")

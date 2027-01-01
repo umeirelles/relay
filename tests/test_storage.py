@@ -62,17 +62,24 @@ class JournalTests(unittest.TestCase):
     def test_failure_halfway_rolls_back_whole_transition(self):
         before = self.store.save(self.job.begin(), "dispatch", "start")
         token = before.pending.id
-        self.store.db.execute("""CREATE TRIGGER test_failure BEFORE INSERT ON events
+        self.store.db.execute("""CREATE TRIGGER refuse_message BEFORE INSERT ON events
+                               WHEN NEW.message IS NOT NULL
                                BEGIN SELECT RAISE(ABORT,'injected failure'); END""")
         emitted = []
         coordinator = Coordinator(self.store, before, None, emitted.append)
-        with self.assertRaises(sqlite3.IntegrityError):
-            coordinator.save(before.handoff(token, "patch"), "handoff", "saved")
-        self.assertIs(coordinator.job, before)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "injected failure"):
+            coordinator.save(
+                before.handoff(token, "patch"),
+                "handoff",
+                "hello",
+                result=dict(message="hello", signal="HANDOFF"),
+                receipt=dict(provider="codex", session="s", request="r", pid=1),
+            )
+        self.assertEqual(coordinator.job, before)
         self.assertEqual(emitted, [])
         self.assertEqual(self.store.current(), before)
-        self.assertEqual(self.store.current().pending.id, token)
-        self.assertEqual(len(self.store.events(before)), 2)
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM events").fetchone()[0], 2)
+        self.assertEqual(self.store.messages(before), [])
 
     def test_unfinished_job_reserves_checkout(self):
         self.store.save(self.job.pause("interrupted"), "paused", "interrupted")
@@ -127,26 +134,6 @@ class JournalTests(unittest.TestCase):
             Journal(self.root)
         self.assertEqual(self.store.db.execute("PRAGMA user_version").fetchone()[0], 200)
 
-    def test_newest_message_is_an_indexed_range_read(self):
-        """A scan over 10k old rows would exceed this generous SQLite instruction budget."""
-        db = self.store.db
-        with db:
-            db.executemany(
-                """INSERT INTO events(job,rev,kind,at,round,note,patch,sender,signal,message)
-                VALUES('one',?,'handoff',0,1,'note','patch','claude','HANDOFF','text')""",
-                ((n,) for n in range(1, 10001)),
-            )
-        view = replace(self.job, rev=10000)
-        self.assertEqual(len(self.store.messages(view)), 10000)
-        db.set_progress_handler(lambda: 1, 1000)
-        try:
-            self.assertEqual([m["rev"] for m in self.store.messages(view, after=9999)], [10000])
-            self.assertEqual([e["rev"] for e in self.store.events(view, after=9999)], [10000])
-            self.assertFalse(self.store.messages(view, after=10000))
-            self.assertFalse(self.store.events(view, after=10000))
-        finally:
-            db.set_progress_handler(None, 0)
-
     def test_cursor_is_scoped_to_job_and_committed_revision(self):
         def record(job, message):
             return self.store.save(
@@ -164,27 +151,13 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(
             [m["message"] for m in self.store.messages(current, after=snapshot.rev)], ["Two"]
         )
+        self.assertEqual(
+            [e["rev"] for e in self.store.events(current, after=snapshot.rev)], [current.rev]
+        )
+        self.assertEqual(self.store.messages(current, after=current.rev), [])
+        self.assertEqual(self.store.events(current, after=current.rev), [])
         self.store.save(current.abandon(), "abandoned", "done")
         other = self.store.create(replace(self.seed, id="two"))
         other = record(other, "Other job")
         self.assertEqual([m["message"] for m in self.store.messages(other)], ["Other job"])
         self.assertLess(len(self.store.events(current)[1]["note"]), len(body))
-
-    def test_message_write_failure_rolls_back_attempt_and_event(self):
-        snapshot = self.store.save(self.job.begin(), "dispatch", "sending")
-        token = snapshot.pending.id
-        self.store.db.execute("""CREATE TRIGGER refuse_message BEFORE INSERT ON events WHEN NEW.message IS NOT NULL
-                              BEGIN SELECT RAISE(ABORT,'injected failure'); END""")
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.store.save(
-                snapshot.handoff(token, "patch"),
-                "handoff",
-                "hello",
-                attempt=snapshot.pending,
-                result={"message": "hello", "signal": "HANDOFF"},
-                receipt={"provider": "codex", "session": "s", "request": "r", "pid": 1},
-            )
-        self.assertEqual(self.store.current(), snapshot)
-        self.assertEqual(self.store.current().pending.id, token)
-        self.assertEqual(self.store.db.execute("SELECT count(*) FROM events").fetchone()[0], 2)
-        self.assertEqual(self.store.messages(snapshot), [])

@@ -2,7 +2,7 @@
 
 import json
 import os
-import sqlite3
+import shlex
 import subprocess as sp
 import sys
 import tempfile
@@ -10,9 +10,15 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+from relay.storage import Journal
+
 HERE = Path(__file__).resolve().parent
 CLI = str(HERE.parent)
 TASK = "Implement mean. An empty list returns zero."
+
+
+def check(code):
+    return shlex.join([sys.executable, "-B", "-c", code])
 
 
 class Sandbox(unittest.TestCase):
@@ -68,11 +74,12 @@ class Sandbox(unittest.TestCase):
         path = self.repo / ".git/calls"
         return path.read_text().splitlines() if path.exists() else []
 
-    def job(self):
-        return self.home / self.state()["id"]
+    def prompts(self):
+        return [json.loads(line) for line in (self.repo / ".git/prompts").read_text().splitlines()]
+
+    def events(self):
+        return json.loads(self.relay("log", "--json"))["events"]
 
     def state(self):
-        with closing(sqlite3.connect(self.home / "runs.sqlite3")) as db:
-            return json.loads(
-                db.execute("select state from jobs order by rowid desc limit 1").fetchone()[0]
-            )
+        with closing(Journal(self.home, readonly=True)) as db:
+            return db.current()

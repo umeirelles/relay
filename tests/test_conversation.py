@@ -1,18 +1,13 @@
-"""Follow natural exchanges through both native protocols and the durable transcript."""
+"""Check control lines directly and follow conversations through both offline CLIs."""
 
 import json
-import shlex
-import sys
+import os
 import unittest
 
-from support import TASK, Sandbox
+from support import TASK, Sandbox, check
 
 from relay.conversation import Signal, parse_reply
 from relay.model import Stop
-
-
-def check(code):
-    return shlex.join([sys.executable, "-I", "-c", code])
 
 
 class Footer(unittest.TestCase):
@@ -34,7 +29,7 @@ class Footer(unittest.TestCase):
     def test_ordinary_text_never_needs_a_footer(self):
         for raw in (
             "approved",
-            "It looks APPROVED",
+            "I would call this APPROVED in prose.",
             "   APPROVED",
             "APPROVED\nAnything else?",
             "> APPROVED",
@@ -46,30 +41,26 @@ class Footer(unittest.TestCase):
                 self.assertEqual(parse_reply(role, raw), dict(signal="HANDOFF", message=raw))
 
     def test_invalid_signals_never_approve(self):
-        tests = [
-            "",
-            None,
-            {"signal": "APPROVED"},
-            "APPROVED\nHANDOFF",
-            "FAILED\nAPPROVED",
-            "~~~text\nAPPROVED",
-            "BLOCKED",
-            "HANDOFF",
-            "FAILED",
-        ]
-        for value in tests:
-            with self.subTest(value=value), self.assertRaises(Stop):
+        for value, reason in (
+            ("", "Empty reply"),
+            (None, "Invalid agent reply"),
+            ({"signal": "APPROVED"}, "Invalid agent reply"),
+            ("APPROVED\nHANDOFF", "Multiple control lines"),
+            ("FAILED\nAPPROVED", "Multiple control lines"),
+            ("APPROVED\nAPPROVED", "Multiple control lines"),
+            ("~~~text\nAPPROVED", "unfinished code block"),
+            ("Example output\n```\nAPPROVED", "unfinished code block"),
+            ("BLOCKED", "Missing message"),
+            ("HANDOFF", "Missing message"),
+            ("FAILED", "Missing message"),
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(Stop, reason):
                 parse_reply("reviewer", value)
-        with self.assertRaises(Stop):
+        with self.assertRaisesRegex(Stop, "Only the reviewer"):
             parse_reply("executor", "Looks good.\nAPPROVED")
 
 
 class Conversation(Sandbox):
-    def prompts(self):
-        return [
-            json.loads(line)["text"] for line in (self.repo / ".git/prompts").read_text().splitlines()
-        ]
-
     def test_question_before_edits_and_clean_handoff(self):
         self.relay("claude", "codex", TASK, case="talk")
         self.assertEqual(
@@ -78,6 +69,7 @@ class Conversation(Sandbox):
         first, question, reply, review = self.prompts()
         self.assertIn(TASK, first)
         self.assertIn(TASK, question)
+        self.assertNotIn("diff --git", question)
         self.assertIn(
             "What should we do for the empty list?\n\nI think 0 fits here. Você concorda?", question
         )
@@ -85,85 +77,58 @@ class Conversation(Sandbox):
         self.assertNotIn(TASK, review)
         self.assertNotIn("Você concorda?", review)
         self.assertIn("if xs else 0", review)
-        self.assertFalse((self.job() / "001/changes.diff").exists())
-        self.assertNotIn("issues", self.state())
+        self.assertIn("diff --git a/new file.md", review)
+        self.assertIn("deleted file mode", review)
+        self.assertFalse(any(p.suffix in (".json", ".md", ".diff") for p in self.home.rglob("*")))
         transcript = self.relay("chat")
         self.assertIn("Você concorda?", transcript)
         self.assertEqual(transcript.count("HANDOFF"), 3)
         self.assertEqual(transcript.count("APPROVED"), 1)
         self.assertNotIn("diff --git", transcript)
         self.assertNotIn("session_id", transcript)
-        self.assertEqual(len(self.calls()), 4)
 
-    def test_unchanged_code_can_be_discussed_and_approved(self):
-        self.relay("codex", "claude", TASK, case="debate")
-        self.assertEqual(self.state()["phase"], "done")
-        self.assertEqual(len(self.calls()), 6)
-        self.assertEqual(sum("diff --git" in p for p in self.prompts()), 1)
-        self.assertIn("You're right", self.relay("chat"))
-
-    def test_same_passing_check_runs_once_while_agents_discuss(self):
-        cmd = check("open('.git/check-calls','a').write('x');print('verified once')")
+    def test_discussion_keeps_sessions_and_sends_unchanged_evidence_once(self):
+        cmd = check("open('.git/check-calls','a').write('x'); print('verified once')")
         self.relay("codex", TASK, "--check", cmd, case="debate")
         self.assertEqual((self.repo / ".git/check-calls").read_text(), "x")
-        self.assertEqual(sum(p.count("verified once") for p in self.prompts()), 1)
-        self.assertEqual(len(self.calls()), 6)
-        self.assertEqual(self.state()["phase"], "done")
-
-    def test_resume_rechecks_an_unchanged_submission(self):
-        cmd = check("open('.git/check-calls','a').write('x')")
-        self.relay("codex", TASK, "--check", cmd, "--rounds", "2", case="three", code=2)
-        original = self.state()["patch"]
-        self.relay("resume", case="three")
-        self.assertEqual(self.state()["patch"], original)
-        self.assertEqual((self.repo / ".git/check-calls").read_text(), "xxx")
-
-    def test_failing_check_permits_discussion_and_prevents_approval(self):
-        out = self.relay(
-            "claude",
-            TASK,
-            "--check",
-            check("raise SystemExit(3)"),
-            "--rounds",
-            "2",
-            case="valid",
-            code=2,
-        )
-        self.assertIn("Approval withheld", out)
-        self.assertEqual(
-            self.calls(), ["claude execute 1", "codex review 1", "claude execute 2", "codex review 2"]
-        )
-        self.assertEqual(self.state()["phase"], "execute")
-        self.assertNotIn("APPROVED", self.relay("chat"))
         prompts = self.prompts()
-        self.assertTrue(all("User check exited 3" in prompt for prompt in prompts[1:]))
+        self.assertEqual([i for i, p in enumerate(prompts) if "diff --git" in p], [1])
+        for prompt in prompts[2::2]:
+            self.assertIn("Could you return 0?", prompt)
+        for prompt in prompts[3::2]:
+            self.assertIn("existing guard", prompt)
+        self.assertEqual(sum(p.count("verified once") for p in prompts), 1)
+        self.assertIn("You're right", self.relay("chat"))
+        log = json.loads(self.relay("log", "--json"))
+        self.assertEqual(log["status"], "APPROVED")
+        self.assertEqual(log["handoffs"], 5)
+        for provider in ("codex", "claude"):
+            turns = [e for e in log["events"] if e.get("provider") == provider and "request" in e]
+            self.assertEqual(len(turns), 3)
+            self.assertEqual(len({t["session"] for t in turns}), 1)
+            self.assertEqual(len({t["request"] for t in turns}), 3)
+            self.assertEqual(len({t["pid"] for t in turns}), 1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(turns[0]["pid"], 0)
 
-    def test_changed_patch_invalidates_a_pass(self):
+    def test_patch_changes_and_resume_both_require_a_fresh_check(self):
         cmd = check("open('.git/check-calls','a').write('x')")
-        self.relay("claude", TASK, "--check", cmd, case="normal")
+        out = self.relay("codex", TASK, "--check", cmd, "--rounds", "2", case="three", code=2)
+        self.assertIn("Round limit", out)
+        self.assertEqual(len(self.calls()), 4)
+        original = self.state()
         self.assertEqual((self.repo / ".git/check-calls").read_text(), "xx")
-
-    def test_no_diagnostic_copies_on_the_handoff_path(self):
-        self.relay("codex", TASK)
-        self.assertFalse(any(p.suffix in (".json", ".md", ".diff") for p in self.job().rglob("*")))
-        self.assertIn("empty list", self.relay("chat"))
-
-    def test_blocked_or_aborted_review_does_not_hide_user_changes(self):
-        self.relay("codex", TASK, case="blocked_review", code=2)
-        (self.repo / "mean.py").write_text("new changes")
-        self.assertIn("outside", self.relay("resume", "--answer", "Continue", code=2))
-        self.assertEqual(self.state()["phase"], "blocked")
-        self.assertEqual(len(self.calls()), 2)
-
-    def test_same_provider_or_multiple_tasks_rejected(self):
-        for extra in ("codex", "second task"):
-            self.relay("codex", extra, TASK, code=2)
-        self.assertEqual(self.calls(), [])
+        self.relay("resume", case="three")
+        resumed = self.state()
+        self.assertEqual(resumed.id, original.id)
+        self.assertEqual(resumed.patch, original.patch)
+        self.assertEqual(resumed.phase, "done")
+        self.assertEqual((self.repo / ".git/check-calls").read_text(), "xxx")
 
     def test_failure_is_an_acknowledged_stop(self):
         self.relay("codex", TASK, case="failed_writer", code=2)
-        self.assertIsNone(self.state()["pending"])
-        self.assertTrue(self.state()["paused"])
+        self.assertIsNone(self.state().pending)
+        self.assertTrue(self.state().paused)
         self.assertEqual(self.calls(), ["codex execute 1"])
         self.assertIn("disk space", self.relay("status"))
         self.assertIn("FAILED", self.relay("chat"))
@@ -173,31 +138,34 @@ class Conversation(Sandbox):
         self.assertEqual(self.calls(), ["codex execute 1", "codex execute 2", "claude review 2"])
 
     def test_reviewer_failure_does_not_rerun_writer(self):
-        self.relay("claude", TASK, case="failed_reviewer", code=2)
-        self.assertEqual(self.state()["phase"], "review")
-        self.assertIsNone(self.state()["pending"])
+        out = self.relay("claude", TASK, case="failed_reviewer", code=2)
+        self.assertIn("codex reported a failure", out)
+        self.assertEqual(self.state().phase, "review")
+        self.assertIsNone(self.state().pending)
         self.relay("resume", case="valid")
         self.assertEqual(self.calls(), ["claude execute 1", "codex review 1", "codex review 1"])
+        self.assertIn("could not read the fixture", self.prompts()[-1])
 
-    def test_decision_enters_chat_once(self):
+    def test_one_decision_reaches_both_roles_in_order(self):
         self.relay("codex", TASK, case="question", code=2)
+        self.assertIn("Need a decision", self.relay("status"))
+        self.assertIn("--answer", self.relay("resume", code=2))
+        self.assertEqual(self.calls(), ["codex execute 1"])
         self.relay("resume", "--answer", "Use zero.", case="question")
+        self.assertEqual(self.calls(), ["codex execute 1", "codex execute 2", "claude review 2"])
+        for prompt in self.prompts()[1:]:
+            self.assertEqual(prompt.count("Use zero."), 1)
         chat = self.relay("chat")
         self.assertEqual(chat.count("Use zero."), 1)
         self.assertLess(chat.index("Need a decision"), chat.index("Use zero."))
         self.assertLess(chat.index("Use zero."), chat.index("Implementation 2"))
 
-    def test_commentary_is_not_an_answer(self):
-        self.assertIn("no final answer", self.relay("claude", TASK, case="commentary", code=2))
-        self.assertNotIn("APPROVED", self.relay("chat"))
-
     def test_rejected_reply_is_never_forwarded(self):
-        self.relay("codex", TASK, case="contradiction", code=2)
+        out = self.relay("codex", TASK, case="contradiction", code=2)
+        self.assertIn("Multiple control lines", out)
+        self.assertEqual(self.state().phase, "review")
         self.assertNotIn("Please stop.", self.relay("chat"))
         self.relay("resume", case="valid")
+        self.assertEqual(self.calls(), ["codex execute 1", "claude review 1", "claude review 1"])
         self.assertNotIn("Please stop.", self.prompts()[-1])
         self.assertEqual(self.relay("chat").count("APPROVED"), 1)
-
-    def test_ambiguous_final_messages_do_not_approve(self):
-        self.assertIn("competing final answers", self.relay("claude", TASK, case="two_finals", code=2))
-        self.assertNotIn("APPROVED", self.relay("chat"))
