@@ -5,29 +5,52 @@ when you link two open sessions, Codex plans and reviews while Claude implements
 Relay passes messages between them automatically. Approval ends the task and
 leaves your changes unstaged.
 
-## Run the offline demo
-
-From the Relay source directory, use Python 3.11+ and Git on macOS or Linux.
-The demo needs no provider accounts or third-party Python packages.
-
-```sh
-python3 . demo
-python3 -m relay demo claude
-```
-
-The two commands swap roles. Each demo uses two scripted processes in a disposable Git repository. It makes no model calls. Add `--fast` to skip the pauses.
-
 ## Install Relay
 
-From the Relay source directory, create a virtual environment or activate your
-existing one. Keep it outside the project where the agents will work.
+Choose one installation method. Both put the `relay` command on your path
+without requiring a source checkout or `uv`.
+
+### Homebrew on macOS or Linux
+
+The [Homebrew formula](https://github.com/umeirelles/homebrew-tap/blob/main/Formula/relay.rb)
+includes Python and Git as dependencies. Use the full name to select this CLI.
 
 ```sh
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install .
-relay doctor
+brew install umeirelles/tap/relay
 ```
+
+To upgrade, run `brew update` followed by `brew upgrade umeirelles/tap/relay`.
+
+### Linux with pipx
+
+Use Python 3.11+ and Git. On Debian 12+ or Ubuntu 24.04+, install the prerequisites
+if needed. On other distributions, follow the [pipx installation guide](https://pipx.pypa.io/stable/how-to/install-pipx.html).
+
+```sh
+sudo apt update
+sudo apt install git pipx
+pipx ensurepath
+```
+
+Open a new terminal, then install the latest code from the public repository.
+
+```sh
+pipx install git+https://github.com/umeirelles/relay.git
+```
+
+To upgrade, run `pipx upgrade relay-local-preview`. The package installs a
+command named `relay`.
+
+### Verify the installation
+
+```sh
+relay --version
+relay demo --fast
+```
+
+The offline demo uses scripted agents in a disposable Git checkout. It needs
+no accounts and makes no model calls. Expect `APPROVED` at the end. Use
+`relay demo claude --fast` to swap roles.
 
 Relay uses your existing Codex and Claude Code logins. `relay doctor` checks
 both CLI versions and login status without starting a model. If needed, run
@@ -118,6 +141,10 @@ settings if the installed files are unchanged. Restart open sessions afterward.
 The installer uses `.claude/settings.local.json`, `.codex/hooks.json` and local
 Git exclusions. The registry and settings backup live in the checkout's Git metadata.
 
+Before switching installers or uninstalling Relay, remove the hooks in each
+checkout where you installed them. Then use `brew uninstall umeirelles/tap/relay`
+or `pipx uninstall relay-local-preview` with the original installer.
+
 ## Start a task in Relay-managed sessions
 
 Choose one of the following in a clean, trusted Git checkout with an existing commit. Keep Relay outside that checkout.
@@ -196,6 +223,17 @@ All three log views omit task text, replies, commands, check output and raw erro
 - `terminal.py` displays turns, history and status. `demo.py` runs the same workflow with scripted providers in a temporary checkout.
 
 ## Verify from source
+
+From the Relay source directory, run `python3 . demo --fast` with Python 3.11+
+and Git. To install the CLI for development, use a virtual environment.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e .
+```
+
+Run the offline suite and optional style checks.
 
 ```sh
 python3 -B -m unittest discover -s tests -v
