@@ -2,9 +2,9 @@
 
 import uuid
 
-from relay.core.model import Stop
+from relay.model import Stop
 
-from .stdio import Session
+from .session import Session
 
 
 class Claude(Session):
@@ -36,20 +36,19 @@ class Claude(Session):
             "none",
         ] + (["--model", self.model] if self.model else [])
 
-    async def control(self, name):
+    async def initialize(self):
         rid = str(uuid.uuid4())
-        await self.send({"type": "control_request", "request_id": rid, "request": {"subtype": name}})
+        await self.send(
+            {"type": "control_request", "request_id": rid, "request": {"subtype": "initialize"}}
+        )
         while True:
             event = await self.read()
             if event.get("type") == "control_request":
                 raise Stop("Claude requested an interactive action. No permission granted.")
             if event.get("type") == "control_response" and event["response"].get("request_id") == rid:
                 if event["response"].get("subtype") != "success":
-                    raise Stop(f"Claude refused {name}.")
+                    raise Stop("Claude refused initialization.")
                 return
-
-    async def initialize(self):
-        await self.control("initialize")
 
     async def turn(self, prompt):
         rid = str(uuid.uuid4())

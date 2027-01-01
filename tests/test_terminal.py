@@ -11,7 +11,7 @@ from pathlib import Path
 
 from support import CLI
 
-from relay.terminal.screen import badge, clean, next_step, stream
+from relay.terminal import badge, clean, next_step, stream
 
 
 class Display(unittest.TestCase):

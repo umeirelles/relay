@@ -1,3 +1,3 @@
-from relay.terminal.cli import cli
+from relay.cli import cli
 
 raise SystemExit(cli())

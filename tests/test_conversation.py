@@ -1,12 +1,18 @@
 """Follow natural exchanges through both native protocols and the durable transcript."""
 
 import json
+import shlex
+import sys
 import unittest
 
 from support import TASK, Sandbox
 
-from relay.core.model import Stop
-from relay.core.protocol import Signal, parse_reply
+from relay.conversation import Signal, parse_reply
+from relay.model import Stop
+
+
+def check(code):
+    return shlex.join([sys.executable, "-I", "-c", code])
 
 
 class Footer(unittest.TestCase):
@@ -95,6 +101,59 @@ class Conversation(Sandbox):
         self.assertEqual(len(self.calls()), 6)
         self.assertEqual(sum("diff --git" in p for p in self.prompts()), 1)
         self.assertIn("You're right", self.relay("chat"))
+
+    def test_same_passing_check_runs_once_while_agents_discuss(self):
+        cmd = check("open('.git/check-calls','a').write('x');print('verified once')")
+        self.relay("codex", TASK, "--check", cmd, case="debate")
+        self.assertEqual((self.repo / ".git/check-calls").read_text(), "x")
+        self.assertEqual(sum(p.count("verified once") for p in self.prompts()), 1)
+        self.assertEqual(len(self.calls()), 6)
+        self.assertEqual(self.state()["phase"], "done")
+
+    def test_resume_rechecks_an_unchanged_submission(self):
+        cmd = check("open('.git/check-calls','a').write('x')")
+        self.relay("codex", TASK, "--check", cmd, "--rounds", "2", case="three", code=2)
+        original = self.state()["patch"]
+        self.relay("resume", case="three")
+        self.assertEqual(self.state()["patch"], original)
+        self.assertEqual((self.repo / ".git/check-calls").read_text(), "xxx")
+
+    def test_failing_check_permits_discussion_and_prevents_approval(self):
+        out = self.relay(
+            "claude",
+            TASK,
+            "--check",
+            check("raise SystemExit(3)"),
+            "--rounds",
+            "2",
+            case="valid",
+            code=2,
+        )
+        self.assertIn("Approval withheld", out)
+        self.assertEqual(
+            self.calls(), ["claude execute 1", "codex review 1", "claude execute 2", "codex review 2"]
+        )
+        self.assertEqual(self.state()["phase"], "execute")
+        self.assertNotIn("APPROVED", self.relay("chat"))
+        prompts = self.prompts()
+        self.assertTrue(all("User check exited 3" in prompt for prompt in prompts[1:]))
+
+    def test_changed_patch_invalidates_a_pass(self):
+        cmd = check("open('.git/check-calls','a').write('x')")
+        self.relay("claude", TASK, "--check", cmd, case="normal")
+        self.assertEqual((self.repo / ".git/check-calls").read_text(), "xx")
+
+    def test_no_diagnostic_copies_on_the_handoff_path(self):
+        self.relay("codex", TASK)
+        self.assertFalse(any(p.suffix in (".json", ".md", ".diff") for p in self.job().rglob("*")))
+        self.assertIn("empty list", self.relay("chat"))
+
+    def test_blocked_or_aborted_review_does_not_hide_user_changes(self):
+        self.relay("codex", TASK, case="blocked_review", code=2)
+        (self.repo / "mean.py").write_text("new changes")
+        self.assertIn("outside", self.relay("resume", "--answer", "Continue", code=2))
+        self.assertEqual(self.state()["phase"], "blocked")
+        self.assertEqual(len(self.calls()), 2)
 
     def test_same_provider_or_multiple_tasks_rejected(self):
         for extra in ("codex", "second task"):

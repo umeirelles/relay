@@ -5,14 +5,36 @@ import sqlite3
 import time
 import uuid
 
-from relay.core.model import TERMINAL, Message, Stop
+from relay.model import TERMINAL, Message, Stop
 
-from .schema import prepare
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, rev INTEGER NOT NULL, phase TEXT NOT NULL, state TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active ON jobs ((1))
+    WHERE phase NOT IN ('done','abandoned');
+CREATE TABLE IF NOT EXISTS events (
+    job TEXT NOT NULL REFERENCES jobs(id), rev INTEGER NOT NULL,
+    kind TEXT NOT NULL, at REAL NOT NULL, round INTEGER NOT NULL,
+    note TEXT NOT NULL, attempt TEXT, patch TEXT NOT NULL,
+    sender TEXT, signal TEXT, message TEXT, session TEXT, request TEXT, pid INTEGER,
+    PRIMARY KEY(job,rev)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS one_reply ON events(job,sender,session,request)
+    WHERE request IS NOT NULL;
+"""
+
+
+def prepare(db, readonly):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if not version and not readonly:
+        db.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version=1;\nCOMMIT;")
+    elif version != 1:
+        raise Stop("Unsupported journal version. Open it with the matching Relay version.")
 
 
 class Journal:
     def __init__(self, root, readonly=False):
-        self.root = root
         path = root / "runs.sqlite3"
         if readonly and not path.is_file():
             raise Stop("No saved task in this checkout.")
@@ -43,7 +65,7 @@ class Journal:
 
     def events(self, state, *, after=-1):
         rows = self.db.execute(
-            "SELECT * FROM events WHERE job=? AND rev>? AND rev<=? ORDER BY rev",
+            "SELECT rev, at, round, kind, note FROM events WHERE job=? AND rev>? AND rev<=? ORDER BY rev",
             (state["id"], after, state["rev"]),
         )
         return [dict(row) for row in rows]
@@ -69,35 +91,34 @@ class Journal:
         return state
 
     def _event(self, state, kind, note, token, receipt=None, result=None):
-        sender, signal, message = None, None, None
         r = receipt or {}
+        body = result or {}
         if kind == "answered":
-            sender, signal, message = "user", "ANSWER", note
-        elif receipt:
-            sender = receipt["provider"]
-            if result:
-                signal, message = result["signal"], result["message"]
+            r = {"provider": "user"}
+            body = {"signal": "ANSWER", "message": note}
+        event = dict(
+            job=state["id"],
+            rev=state["rev"],
+            at=state["updated"],
+            round=state["round"],
+            kind=kind,
+            patch=state["patch"],
+            attempt=token,
+            note=note if len(note) <= 240 else note[:239] + "…",
+            sender=r.get("provider"),
+            session=r.get("session"),
+            request=r.get("request"),
+            pid=r.get("pid"),
+            signal=body.get("signal"),
+            message=body.get("message"),
+        )
         try:
             self.db.execute(
                 """INSERT INTO events(job,rev,kind,at,round,note,attempt,patch,
-                       sender,signal,message,session,request,pid)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    state["id"],
-                    state["rev"],
-                    kind,
-                    state["updated"],
-                    state["round"],
-                    note if len(note) <= 240 else note[:239] + "…",
-                    token,
-                    state["patch"],
-                    sender,
-                    signal,
-                    message,
-                    r.get("session"),
-                    r.get("request"),
-                    r.get("pid"),
-                ),
+                   sender,signal,message,session,request,pid)
+                   VALUES(:job,:rev,:kind,:at,:round,:note,:attempt,:patch,
+                   :sender,:signal,:message,:session,:request,:pid)""",
+                event,
             )
         except sqlite3.IntegrityError as exc:
             if receipt and exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
@@ -125,7 +146,14 @@ class Journal:
         if current and not finish and kind != "paused":
             raise Stop("Still waiting for the preceding attempt.")
         next_state = dict(state, **changes)
-        next_state.update(rev=state["rev"] + 1, updated=time.time())
+        # Keep the 0.5 checkpoint format, deriving its pause flag in one place.
+        next_state.update(
+            rev=state["rev"] + 1,
+            updated=time.time(),
+            paused=kind in ("paused", "blocked", "failed"),
+        )
+        if next_state["phase"] != "blocked":
+            next_state.pop("blocked_role", None)
         if dispatch:
             next_state["pending"] = dispatch
         if finish:

@@ -4,11 +4,11 @@ One developer request. Two persistent coding sessions. The first agent edits and
 
 ## Run the offline demo
 
-Python 3.11+ and Git are required on macOS or Linux. The ZIP runs directly without installation or third-party Python packages.
+Run from the project root with Python 3.11+ and Git on macOS or Linux. Relay has no third-party runtime dependencies.
 
 ```sh
-python3 Relay-0.5.zip demo
-python3 Relay-0.5.zip demo claude
+python3 . demo
+python3 -m relay demo claude
 ```
 
 The two commands swap roles. Each demo uses two scripted processes in a disposable Git repository. It makes no model calls. Add `--fast` to skip the pauses.
@@ -17,11 +17,10 @@ The two commands swap roles. Each demo uses two scripted processes in a disposab
 
 Both provider CLIs must be installed, compatible and signed in. The authenticated pairing has not been verified. Try a disposable checkout first. When using live agents, task text, code, messages and check output can go to the providers and use quota or incur charges.
 
-Run these from the folder containing the downloaded archive.
+Install the command in your virtual environment from the project root.
 
 ```sh
-RELAY_ARCHIVE="$PWD/Relay-0.5.zip"
-relay() { python3 "$RELAY_ARCHIVE" "$@"; }
+python3 -m pip install .
 relay doctor
 ```
 
@@ -32,7 +31,7 @@ relay codex claude "Handle empty lists and add a regression test"
 relay claude codex "Handle empty lists and add a regression test"
 ```
 
-The second name is optional. `relay codex "Fix the parser"` picks Claude Code as reviewer. Use `-` instead of task text to read from stdin. To work elsewhere, put `--repo /path/to/project` before the subcommand. From extracted source, `python3 .` also works. For a permanent command, install the extracted project in your virtual environment with `python3 -m pip install .`.
+The second name is optional. `relay codex "Fix the parser"` picks Claude Code as reviewer. Use `-` instead of task text to read from stdin. To work elsewhere, put `--repo /path/to/project` before the subcommand. For the ZIP distribution, replace `relay` with `python3 /path/to/Relay-0.5.zip`.
 
 | Option | Effect |
 |---|---|
@@ -65,4 +64,22 @@ Ctrl-C stops the owning invocation. After an uncertain writer or check, inspect 
 - Only the executor can edit. Claude Code receives read tools, plus Edit and Write as executor. Codex must confirm its assigned sandbox. Use trusted local profiles. These restrictions do not isolate arbitrary code on your computer.
 - Approval needs a nonempty UTF-8 text patch of at most 240,000 bytes. It includes new non-ignored files. Staging, changing branches, binary changes, submodule changes or unexpected edits during review or checks stop the run. Relay does not commit, push or start another task.
 - The Git metadata directory contains `relay-05/runs.sqlite3`, provider diagnostics and any check logs. They can contain sensitive data. There are no per-turn transcript or diff files. Version 0.4 jobs remain separate. Finish them with their original version.
-- See [ARCHITECTURE.md](ARCHITECTURE.md) for the backend and regression tests.
+
+## Backend
+
+`cli.py` opens the checkout and starts one job. `workflow.py` owns turn order, recovery and approval. `conversation.py` parses replies and sends each live role only new messages. The reviewer gets a new diff when the patch changes. Older `HANDOFF` and `FAILED` footers remain readable.
+
+- `providers/` keeps two processes alive. A turn ends on a successful native result for the expected session and request. Only one agent has the turn at a time.
+- `model.py` defines job state. `storage.py` records a pending action before dispatch, then saves the reply and next phase in one SQLite transaction. Each role reads new events by job ID and revision.
+- `workspace.py` owns the lock, Git snapshots and optional check. After both CLIs close, Relay verifies the reviewed patch again before saving approval.
+- `terminal.py` displays turns, history and status. `demo.py` runs the same workflow with scripted providers in a temporary checkout.
+
+## Verify from source
+
+```sh
+python3 -B -m unittest discover -s tests -v
+ruff check .
+ruff format --check .
+```
+
+The tests use real Git repositories and scripted CLI subprocesses. They run offline. Ruff is optional.

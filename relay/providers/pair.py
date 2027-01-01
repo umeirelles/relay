@@ -2,10 +2,12 @@
 
 import asyncio
 
-from relay.core.model import Receipt, Stop
+from relay.model import Receipt, Stop
 
 from .claude import Claude
 from .codex import Codex
+
+ADAPTERS = {"codex": Codex, "claude": Claude}
 
 
 class Pair:
@@ -14,14 +16,11 @@ class Pair:
     def __init__(self, state, folder, timeout, lease_fd, simulator=None):
         self.timeout = timeout
         self.members = {}
-        for role in ["executor", "reviewer"]:
+        for role in ("executor", "reviewer"):
             name = state[role]
-            adapter = {"codex": Codex, "claude": Claude}[name]
-            self.members[name] = adapter(role, state["models"][name], folder)
-
-            self.members[name].lease_fd = lease_fd
-            if simulator is not None:
-                self.members[name].launch = [*simulator, name]
+            self.members[name] = ADAPTERS[name](
+                role, state["models"][name], folder, lease_fd, simulator
+            )
 
     async def setup(self):
         for member in self.members.values():
@@ -53,15 +52,12 @@ class Pair:
         finally:
             self.runner.close()
 
-    def invoke(self, name, prompt):
-        for m in self.members.values():
-            if m.process.returncode is not None:
-                raise Stop(f"{m.program} died. Its conversation cannot be assumed to continue.")
-        return self.wait(self.members[name].turn(prompt), self.timeout)
-
     def send(self, name, prompt) -> tuple[str, Receipt]:
-        reply, request = self.invoke(name, prompt)
+        for member in self.members.values():
+            if member.process.returncode is not None:
+                raise Stop(f"{member.program} died. Its conversation cannot be assumed to continue.")
         session = self.members[name]
+        reply, request = self.wait(session.turn(prompt), self.timeout)
         return reply, Receipt(
             provider=name, session=session.session, request=request, pid=session.process.pid
         )

@@ -1,0 +1,203 @@
+"""CLI entry point and dependency assembly."""
+
+import argparse
+import contextlib
+import os
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+from . import __version__
+from .model import EMPTY, PEER, TERMINAL, Stop
+from .providers.doctor import doctor
+from .providers.pair import Pair
+from .storage import Journal
+from .terminal import read_only, report, say, stream
+from .workflow import Coordinator
+from .workspace import LocalWorkspace, git, locked, starting_point
+
+
+def positive(value):
+    x = int(value)
+    if x <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return x
+
+
+def parse():
+    parser = argparse.ArgumentParser(
+        prog="relay", description="One coding task. The selected agent executes and its peer reviews."
+    )
+    parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Git checkout or a subdirectory")
+    parser.add_argument("--plain", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--version", action="version", version=f"Relay {__version__} preview")
+    groups = parser.add_subparsers(dest="action", required=True)
+    groups.add_parser("doctor", help="check CLI versions and login status")
+    groups.add_parser("abandon", help="close the paused job without deleting changes")
+    status = groups.add_parser("status", help="inspect the latest job")
+    flags = status.add_mutually_exclusive_group()
+    flags.add_argument("--json", action="store_true", help="machine-readable status")
+    flags.add_argument(
+        "--watch", action="store_true", help="follow a running job without controlling it"
+    )
+    groups.add_parser("chat", help="read the latest task conversation")
+    groups.add_parser("log", help="show the latest job's recorded transitions")
+    demo = groups.add_parser("demo", help="watch a simulated two-round job offline")
+    demo.add_argument("writer", nargs="?", choices=PEER, default="codex")
+    demo.add_argument("--fast", action="store_true", help="omit the demo pacing")
+    for action in [*PEER, "resume"]:
+        command = groups.add_parser(
+            action,
+            help=f"{action} executes, {PEER[action]} reviews"
+            if action in PEER
+            else "continue a paused job with new sessions",
+        )
+        command.add_argument("--rounds", type=positive, default=5, help="maximum new executor turns")
+        command.add_argument(
+            "--timeout", type=positive, default=1200, help="seconds per check or provider turn"
+        )
+        if action in PEER:
+            command.add_argument(
+                "reviewer", nargs="?", choices=[PEER[action]], help="optional reviewer"
+            )
+            command.add_argument("task", help="one request, or - for stdin")
+            command.add_argument("--check", help="trusted check required before approval")
+            command.add_argument("--codex-model")
+            command.add_argument("--claude-model")
+        else:
+            command.add_argument("--answer", help="answer a pending question")
+            command.add_argument(
+                "--retry",
+                action="store_true",
+                help="authorize another attempt after an uncertain writer or check",
+            )
+            command.add_argument(
+                "--keep-edits",
+                action="store_true",
+                help="with --retry, retain and adopt a partial writer patch",
+            )
+    return parser.parse_args()
+
+
+def prepare_job(args):
+    task = (sys.stdin.read() if args.task == "-" else args.task).strip()
+    if not task:
+        raise Stop("Provide one non-empty task.")
+    check = shlex.split(args.check) if args.check is not None else None
+    if check is not None and (not check or not shutil.which(check[0])):
+        raise Stop("Check command not found. Give a program and its arguments.")
+    return dict(
+        id=uuid.uuid4().hex[:20],
+        task=task,
+        executor=args.action,
+        reviewer=PEER[args.action],
+        models=dict(codex=args.codex_model, claude=args.claude_model),
+        base=starting_point(),
+        patch=EMPTY,
+        check=check,
+        round=0,
+        phase="execute",
+        reason="",
+        handoffs=0,
+    )
+
+
+def dispatch(args, simulator=None):
+    os.chdir(args.repo)
+    os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")))
+    gitdir = Path(os.fsdecode(git("rev-parse", "--absolute-git-dir").rstrip(b"\n")))
+    lock_dir, home = gitdir / "relay", gitdir / "relay-05"
+    if args.action in ("status", "log", "chat"):
+        return read_only(args, home, lock_dir)
+
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    home.mkdir(mode=0o700, exist_ok=True)
+    with locked(lock_dir) as fd, contextlib.closing(Journal(home)) as db:
+        new = args.action in PEER
+        job = db.current(required=not new)
+        if new:
+            if job and job["phase"] not in TERMINAL:
+                raise Stop("Unfinished job. Inspect relay status, then resume or abandon.")
+            job = prepare_job(args)
+        elif job["phase"] in TERMINAL:
+            raise Stop("This task has already ended.")
+        elif args.action == "abandon":
+            db.change(
+                job,
+                "abandoned",
+                "Files retained",
+                finish=(job["pending"] or {}).get("id"),
+                phase="abandoned",
+                reason="Stopped by user. Files retained.",
+            )
+            return report(job)
+
+        if simulator is None and not doctor(say, diagnostics=False):
+            raise Stop("Check both CLI logins. No new turn dispatched.")
+        folder = home / job["id"]
+        if new:
+            folder.mkdir(mode=0o700)
+            job = db.create(job)
+
+        coordinator = Coordinator(db, job, LocalWorkspace(folder, fd), stream)
+        if not new:
+            coordinator.resume(answer=args.answer, retry=args.retry, keep_edits=args.keep_edits)
+        say("Task   " + job["task"])
+        if simulator is None:
+            say(f"Run    {folder}")
+        try:
+            pair = Pair(job, folder, args.timeout, fd, simulator)
+            coordinator.run(pair, rounds=args.rounds, timeout=args.timeout)
+        except (Exception, KeyboardInterrupt):
+            report(db.current())
+            raise
+        ending = (
+            "Simulation finished. No provider calls."
+            if simulator
+            else "Stopped. Changes remain uncommitted."
+        )
+        stream("\nAPPROVED    ·    " + ending)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "_simulate":
+        from .demo import simulate
+
+        simulate(*sys.argv[2:4], sys.argv[4:])
+        return 0
+    args = parse()
+    if args.action == "doctor":
+        return 0 if doctor(say) else 1
+    if args.action == "demo":
+        from .demo import demo
+
+        demo(args, dispatch, say)
+    else:
+        if any(
+            k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+        ):
+            raise Stop("Use a normal checkout without Git directory overrides.")
+        dispatch(args)
+    return 0
+
+
+def cli():
+    os.umask(0o077)
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        return main()
+    except KeyboardInterrupt:
+        say("Interrupted. No automatic continuation.")
+        return 130
+    except (Stop, OSError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+        say(f"STOPPED    {exc}")
+        return 2 if isinstance(exc, Stop) else 1

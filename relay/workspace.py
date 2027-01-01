@@ -1,15 +1,16 @@
-"""Read-only Git inspection using a private index, and the checkout lock."""
+"""Own the checkout lock, Git snapshot and user-supplied check command."""
 
 import contextlib
 import fcntl
 import hashlib
 import os
 import re
+import signal
 import subprocess as sp
 import tempfile
 from pathlib import Path
 
-from relay.core.model import EMPTY, Stop
+from relay.model import EMPTY, Stop
 
 MAX_PATCH = 240_000
 
@@ -106,3 +107,39 @@ def locked(home):
         except BlockingIOError as exc:
             raise Stop("Another Relay run is active in this checkout. Nothing was queued.") from exc
         yield lock.fileno()
+
+
+class LocalWorkspace:
+    def __init__(self, job, lease):
+        self.job, self.lease = job, lease
+
+    def snapshot(self, base):
+        return snapshot(self.job.parent, base)
+
+    def check(self, command, number, attempt, timeout):
+        """Keep the full log on disk and send at most its last 8 KB to the agents."""
+        log = self.job / f"check-{number}-{attempt[:10]}.log"
+        with log.open("w+b") as out:
+            child = sp.Popen(
+                command,
+                start_new_session=True,
+                umask=0o077,
+                pass_fds=(self.lease,),
+                stdin=sp.DEVNULL,
+                stdout=out,
+                stderr=sp.STDOUT,
+            )
+            try:
+                child.wait(timeout=timeout)
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGTERM)
+                with contextlib.suppress(sp.TimeoutExpired):
+                    child.wait(timeout=3)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+                raise
+            size = os.fstat(out.fileno()).st_size
+            out.seek(max(0, size - 8000))
+            return child.returncode, out.read(8000).decode(errors="replace"), log.name

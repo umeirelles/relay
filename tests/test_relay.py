@@ -4,11 +4,32 @@ import fcntl
 import os
 import shlex
 import sqlite3
+import subprocess
 import sys
 import unittest
 from contextlib import closing
 
-from support import TASK, Sandbox
+from support import CLI, TASK, Sandbox
+
+
+class Architecture(unittest.TestCase):
+    def test_workflow_imports_stand_alone(self):
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                """
+import sys
+import relay.workflow
+for name in sys.modules:
+    if name.startswith('relay.'):
+        assert name in {"relay.workflow", "relay.conversation", "relay.model"}, name
+""",
+            ],
+            cwd=CLI,
+            check=True,
+        )
 
 
 class Checkout(Sandbox):

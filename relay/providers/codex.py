@@ -4,10 +4,10 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-from relay.core import __version__
-from relay.core.model import Stop
+from relay import __version__
+from relay.model import Stop
 
-from .stdio import Session, identity
+from .session import Session, identity
 
 
 class Codex(Session):

@@ -1,6 +1,5 @@
 """Shared job vocabulary. No dependencies on adapters, persistence or UI."""
 
-from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal, NotRequired, TypedDict
 
@@ -12,16 +11,6 @@ Phase = Literal["execute", "check", "review", "blocked", "done", "abandoned"]
 
 class Stop(Exception):
     """A controlled stop leaves the working files and durable job available."""
-
-
-@dataclass(frozen=True, slots=True)
-class RunOptions:
-    action: str
-    timeout: int
-    rounds: int
-    answer: str | None = None
-    retry: bool = False
-    keep_edits: bool = False
 
 
 class Attempt(TypedDict):
@@ -71,3 +60,8 @@ class Job(TypedDict):
     evidence: NotRequired[Evidence | None]
     question: NotRequired[str]
     blocked_role: NotRequired[str]
+
+
+def check_passed(job: Job) -> bool:
+    evidence = job.get("evidence")
+    return bool(evidence and evidence["patch"] == job["patch"] and evidence["exit_code"] == 0)

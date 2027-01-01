@@ -6,7 +6,7 @@ import json
 import os
 import signal
 
-from relay.core.model import Stop
+from relay.model import Stop
 
 
 def identity(value, what):
@@ -16,20 +16,20 @@ def identity(value, what):
 
 
 class Session:
-    def __init__(self, role, model, folder):
-        self.role, self.model, self.folder = role, model, folder
+    def __init__(self, role, model, folder, lease_fd, simulator):
+        self.model, self.lease_fd = model, lease_fd
         self.writing = role == "executor"
-        self.lease_fd = None
-        self.launch = [self.program]
+        self.launch = [*(simulator or ()), self.program]
+        self.errors = folder / f"{self.program}.stderr"
         self.process = None
         self.session = None
 
     async def start(self):
-        with (self.folder / f"{self.program}.stderr").open("ab") as errors:
+        with self.errors.open("ab") as errors:
             self.process = await asyncio.create_subprocess_exec(
                 *self.launch,
                 *self.flags(),
-                pass_fds=(self.lease_fd,) if self.lease_fd is not None else (),
+                pass_fds=(self.lease_fd,),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=errors,
@@ -42,9 +42,7 @@ class Session:
         data = await self.process.stdout.readline()
         if not data:
             code = await self.process.wait()
-            raise Stop(
-                f"{self.program} exited with code {code}. See {self.folder}/{self.program}.stderr"
-            )
+            raise Stop(f"{self.program} exited with code {code}. See {self.errors}")
         event = json.loads(data)
         if not isinstance(event, dict):
             raise Stop(f"Invalid event from {self.program}.")

@@ -70,6 +70,9 @@ class Recovery(t.Sandbox):
         )
         self.relay("codex", t.TASK, "--check", command, "--timeout", "2", case="valid", code=1)
         self.assertIn("side effects", self.relay("resume", code=2))
+        self.assertIn(
+            "Only an interrupted writer", self.relay("resume", "--retry", "--keep-edits", code=2)
+        )
         self.assertEqual(self.calls(), ["codex execute 1"])
         self.relay("resume", "--retry", case="valid")
         self.assertEqual(self.calls(), ["codex execute 1", "claude review 1"])
@@ -77,6 +80,7 @@ class Recovery(t.Sandbox):
     def test_blocked_reviewer(self):
         self.relay("claude", t.TASK, case="blocked_review", code=2)
         self.relay("resume", "--answer", "Use zero.", case="valid")
+        self.assertNotIn("blocked_role", self.state())
         self.assertEqual(self.calls(), ["claude execute 1", "codex review 1", "codex review 1"])
 
     def test_status_and_log(self):

@@ -6,8 +6,8 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from relay.core.model import EMPTY, Stop
-from relay.storage.journal import Journal
+from relay.model import EMPTY, Stop
+from relay.storage import Journal
 
 
 class JournalTests(unittest.TestCase):

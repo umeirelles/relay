@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from relay.demo.simulator import responses
+from relay.demo import responses
 
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]

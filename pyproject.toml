@@ -11,7 +11,7 @@ readme = "README.md"
 dependencies = []
 
 [project.scripts]
-relay = "relay.terminal.cli:cli"
+relay = "relay.cli:cli"
 
 [tool.setuptools.packages.find]
 include = ["relay", "relay.*"]
