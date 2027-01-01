@@ -23,7 +23,7 @@ class Reply(TypedDict):
 
 
 def parse_reply(role: str, text: str) -> Reply:
-    """Read a completed native turn. Prose, quotes and code samples cannot approve a job."""
+    """Recognize a control signal only on the final line outside a fenced code block."""
     if not isinstance(text, str) or role not in ("executor", "reviewer"):
         raise Stop("Invalid agent reply.")
     if not text.strip():
@@ -62,7 +62,7 @@ Reply naturally to your partner. To ask the user for a decision, end with BLOCKE
 
 
 class Conversation:
-    """Each live agent receives the task once, then only new messages and changed evidence."""
+    """Send the task once per live session and track each role's place in the conversation."""
 
     def __init__(self, messages):
         self.messages = messages
@@ -94,6 +94,7 @@ class Conversation:
             self._review_patch = job.patch
 
         ev = job.evidence
+        # Send passing results with new diffs. Repeat failures so both agents see what blocks approval.
         if ev and job.check_result is not None and (changed or ev.exit_code):
             parts.append(f"User check exited {ev.exit_code}\n" + ev.output_tail)
         self.seen[role] = job.rev

@@ -83,6 +83,7 @@ def snapshot(home, original):
         with tempfile.TemporaryDirectory(dir=home) as temporary:
             env = dict(os.environ, GIT_INDEX_FILE=str(Path(temporary) / "index"))
             git("read-tree", original[0], env=env)
+            # Intent-to-add includes untracked files in the diff without staging their contents.
             git("add", "--intent-to-add", "--", ".", env=env)
             patch = git("diff", *flags, env=env)
     else:

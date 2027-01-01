@@ -12,6 +12,7 @@ class Coordinator:
         self.checked_patch = None  # Only reuse a successful check from this run.
 
     def save(self, job, kind, note, **event):
+        # Dispatch creates the attempt and completion clears it. Both events need its ID.
         attempt = job.pending or self.job.pending
         self.job = self.db.save(job, kind, note, attempt=attempt, **event)
         self.emit(note)
@@ -61,6 +62,7 @@ class Coordinator:
         role = job.role
         name = job.agent
         prompt = self.conversation.prompt(self.job, patch)
+        # Persist the attempt before sending so recovery can detect a crash during an edit.
         job = self.save(job, "dispatch", f"\n{name}   ·   {role}   ·   round {job.round}")
         token = job.pending.id
         text, receipt = pair.send(name, prompt)

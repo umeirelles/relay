@@ -69,6 +69,7 @@ class Codex(Session):
                 raise Stop("Codex reviewer has external MCP servers. Use an isolated CLI profile.")
 
     async def _turn(self, prompt):
+        # Completion events can arrive before turn/start returns the ID needed to match them.
         early = deque()
         response = await self.rpc(
             "turn/start",
@@ -100,6 +101,7 @@ class Codex(Session):
                     has_final = True
                 elif item.get("phase") is None and not has_final:
                     answer = item.get("text")
+            # A turn can still fail or be cancelled after its final message arrives.
             if method == "turn/completed" and data["turn"].get("id") == turn_id:
                 done = data["turn"]
                 if (

@@ -38,6 +38,7 @@ class Session:
             self._process = await asyncio.create_subprocess_exec(
                 *self.launch,
                 *self.flags(),
+                # Keep the checkout locked if Relay exits while this CLI is still editing.
                 pass_fds=(self.lease_fd,),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,

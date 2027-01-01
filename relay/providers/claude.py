@@ -72,6 +72,7 @@ class Claude(Session):
                 ids = [event["user_message_uuid"]]
             if not isinstance(ids, list) or not ids:
                 raise Stop("Claude supplied no message ID. Cannot verify this response.")
+            # Ignore late replies. A result shared by several prompts is unsafe to hand off.
             if rid not in ids:
                 continue
             if ids != [rid] or event.get("is_error") is not False or event.get("subtype") != "success":

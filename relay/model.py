@@ -52,6 +52,8 @@ class Evidence:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Job:
+    """Transitions return new snapshots so a failed save leaves the last committed job intact."""
+
     task: str
     base: tuple[str, str]
     executor: str
@@ -111,6 +113,7 @@ class Job:
         return replace(self, pending=Attempt(self.phase), round=self.round + (self.phase == "execute"))
 
     def _finish(self, token, **changes):
+        # Each retry gets a new token so a late reply cannot finish the new attempt.
         if (
             not self.pending
             or self.pending.id != token
@@ -125,6 +128,7 @@ class Job:
     def handoff(self, token, patch, *, checked_patch=None):
         if self.role == "reviewer":
             return self._finish(token, phase="execute", patch=patch, handoffs=self.handoffs + 1)
+        # The environment can change between runs even when the patch stays identical.
         reuse = patch == self.patch == checked_patch and self.check_result == 0
         phase = "check" if self.check and patch != EMPTY and not reuse else "review"
         return self._finish(
@@ -175,6 +179,7 @@ class Job:
             phase = "review" if self.blocked_role == "reviewer" else "execute"
         elif answer is not None:
             raise Stop("This task has no pending question.")
+        # Only a read-only review can be retried automatically against the same patch.
         if self.outstanding in ("execute", "check"):
             if not retry:
                 raise Stop(

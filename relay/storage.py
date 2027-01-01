@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 
 from relay.model import Attempt, Evidence, Job, Message, Models, Stop
 
+# The constant key in one_active gives all unfinished jobs a single slot per checkout.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, rev INTEGER NOT NULL, phase TEXT NOT NULL, state TEXT NOT NULL
@@ -110,9 +111,10 @@ class Journal:
         return job
 
     def save(self, job: Job, kind, note, *, attempt=None, receipt=None, result=None) -> Job:
-        """Commit the checkpoint and event together, only against the original revision."""
+        """A stale revision or duplicate provider reply rolls back the entire transition."""
         saved = replace(job, rev=job.rev + 1, updated=time.time())
         with self.db:
+            # Matching the revision here prevents a stale snapshot from overwriting a newer one.
             row = self.db.execute(
                 "UPDATE jobs SET rev=?,phase=?,state=? WHERE id=? AND rev=?",
                 (saved.rev, saved.phase, serialize(saved), job.id, job.rev),
