@@ -116,7 +116,7 @@ class Job:
     def verify_patch(self, patch):
         if patch != self.patch:
             raise Stop(
-                "Files changed outside the executor turn. Inspect the checkout before continuing.",
+                "Files changed outside the executor turn.",
                 category="checkout_changed",
             )
 
@@ -140,11 +140,10 @@ class Job:
             self.verify_patch(changes["patch"])
         return replace(self, pending=None, **changes)
 
-    def handoff(self, token, patch, *, checked_patch=None):
+    def handoff(self, token, patch):
         if self.role == "reviewer":
             return self._finish(token, phase="execute", patch=patch, handoffs=self.handoffs + 1)
-        # The environment can change between runs even when the patch stays identical.
-        reuse = patch == self.patch == checked_patch and self.check_result == 0
+        reuse = patch == self.patch and self.check_result == 0
         phase = "check" if self.check and patch != EMPTY and not reuse else "review"
         return self._finish(
             token,
@@ -185,10 +184,13 @@ class Job:
     def resume(self, patch, *, answer=None, retry=False, keep_edits=False):
         if self.phase in TERMINAL:
             raise Stop("This task has already ended.")
+        writer = self.outstanding == "execute"
+        if not writer:
+            self.verify_patch(patch)
         phase = self.phase
         if phase == "blocked":
             if not (answer or "").strip():
-                raise Stop(f'{self.question}  Use relay resume --answer "your decision".')
+                raise Stop(self.question or "A decision is required.")
             if self.blocked_role not in ("reviewer", "executor"):
                 raise Stop("Missing question owner. No turn dispatched.")
             phase = "review" if self.blocked_role == "reviewer" else "execute"
@@ -197,23 +199,24 @@ class Job:
         # Only a read-only review can be retried automatically against the same patch.
         if self.outstanding in ("execute", "check"):
             if not retry:
-                raise Stop(
-                    "An unfinished action may have had side effects. Inspect it before relay resume --retry."
-                )
+                raise Stop("An unfinished action may have had side effects.")
         elif retry or keep_edits:
             raise Stop("There is no interrupted writer or check to retry.")
-        if keep_edits and self.outstanding != "execute":
+        if keep_edits and not writer:
             raise Stop("Only an interrupted writer can use --keep-edits.")
-        if not keep_edits:
-            if retry and patch != self.patch:
-                raise Stop(
-                    "Edits found after interruption. Only a writer can resume with --retry --keep-edits."
-                )
-            self.verify_patch(patch)
+        if writer and patch != self.patch and not keep_edits:
+            raise Stop("Edits found after interruption. They have been left untouched.")
+
+        # The environment can change between runs even when Git sees the same patch.
+        if phase == "review" and self.check and patch != EMPTY:
+            phase = "check"
+        # Keep a failure for the returning writer, never a pass from a previous run.
+        keep_failure = phase == "execute" and patch == self.patch and self.check_result not in (None, 0)
         return replace(
             self,
             phase=phase,
             patch=patch,
+            evidence=self.evidence if keep_failure else None,
             pending=None,
             paused=False,
             question="",

@@ -137,7 +137,10 @@ class Checkout(Sandbox):
     def test_changed_branch_stops_resume(self):
         self.relay("codex", TASK, "--rounds", "1", code=2)
         self.git("switch", "-q", "-c", "other")
-        self.assertIn("branch", self.relay("resume", code=2))
+        out = self.relay("resume", code=2)
+        self.assertIn("branch", out)
+        self.assertIn("git status", out)
+        self.assertNotIn("relay resume", out)
         self.assertEqual(len(self.calls()), 2)
 
     def test_only_budget_limits_discussion(self):
@@ -258,7 +261,10 @@ class Checkout(Sandbox):
 
     def test_test_command_cannot_change_patch(self):
         check = shlex.join([sys.executable, "-c", "open('mean.py','w').write('changed')"])
-        self.assertIn("outside", self.relay("codex", TASK, "--check", check, code=2))
+        out = self.relay("codex", TASK, "--check", check, code=2)
+        self.assertIn("outside", out)
+        self.assertIn("git diff", out)
+        self.assertNotIn("--retry", out)
         self.assertEqual(self.calls(), ["codex execute 1"])
 
 

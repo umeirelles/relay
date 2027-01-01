@@ -54,7 +54,26 @@ def badge(state, active):
     )
 
 
-def next_step(state):
+def checkout_state(home, state):
+    try:
+        return "same" if snapshot(home, state.base)[0] == state.patch else "changed"
+    except (Stop, OSError, ValueError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+def next_step(state, drift=None):
+    if drift == "unknown":
+        return "Cannot verify the checkout. Check git status and HEAD, then run relay status."
+    if drift == "changed":
+        if state.outstanding == "execute":
+            return (
+                "Inspect git status and git diff. To adopt the partial edits, "
+                "use relay resume --retry --keep-edits."
+            )
+        return (
+            "Inspect git status and git diff. Undo only unexpected edits, then run relay status. "
+            "To end the job and keep the files, use relay abandon."
+        )
     if state.phase == "blocked":
         return 'relay resume --answer "your decision"'
     if state.outstanding in ("execute", "check"):
@@ -72,8 +91,9 @@ def report(s, active=False, drift=None):
     if s.phase == "blocked":
         say(f"  {s.question}")
     elif s.reason:
-        say("  " + s.reason)
-    if drift is not None:
+        label = "  " if s.phase in TERMINAL else "  Last stop   "
+        say(label + s.reason)
+    if s.phase == "done" and drift is not None:
         say(
             "  "
             + {
@@ -83,7 +103,7 @@ def report(s, active=False, drift=None):
             }[drift]
         )
     if s.phase not in TERMINAL and not active:
-        say("  Next   " + next_step(s))
+        say("  Next   " + next_step(s, drift))
     if s.phase == "done":
         say("  Stopped. Changes remain uncommitted.")
     say("")
@@ -210,12 +230,7 @@ def read_only(args, home, lock_dir):
                 state = fresh
                 active = state.phase not in TERMINAL and busy(lock_dir)
 
-    drift = None
-    if state.phase == "done":
-        try:
-            drift = "same" if snapshot(home, state.base)[0] == state.patch else "changed"
-        except (Stop, OSError, ValueError, subprocess.TimeoutExpired):
-            drift = "unknown"
+    drift = None if active or state.phase == "abandoned" else checkout_state(home, state)
     if not args.json:
         return report(state, active, drift)
     fields = (
@@ -226,6 +241,7 @@ def read_only(args, home, lock_dir):
         status=badge(state, active),
         active=active,
         checkout=drift,
+        next_step=next_step(state, drift) if not active and state.phase not in TERMINAL else None,
         check=check_text(state),
         outstanding=state.outstanding,
     )

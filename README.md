@@ -40,7 +40,7 @@ The second name is optional. `relay codex "Fix the parser"` picks Claude Code as
 | `--timeout 1200` | Seconds allowed per agent turn or check. Default 1,200 |
 | `--codex-model` and `--claude-model` | Select a model for either CLI |
 
-A check runs with your privileges and without an implicit shell. A failing check reaches the reviewer. It also reaches the executor on the return turn. A successful result can be reused during the same run while the Git patch stays identical. Failed checks run again on the next nonempty submission. Use checks whose inputs are covered by the patch. External state, ignored files and environment changes cannot be detected by Git.
+A check runs with your privileges and without an implicit shell. A failing check reaches the reviewer. It also reaches the executor on the return turn. Relay reuses a pass only within one run while the Git patch stays identical. Resuming a review of a nonempty patch reruns the configured check before the reviewer takes a turn. Failed checks run again on the next nonempty submission. Use checks whose inputs are covered by the patch. External state, ignored files and environment changes cannot be detected by Git.
 
 ## During a run
 
@@ -52,7 +52,7 @@ The terminal shows the conversation as each turn finishes. Ordinary text passes 
 | `relay log` | See the latest job’s turns, checks, outcomes and timing |
 | `relay log --verbose` | Add revision, attempt, process and patch IDs plus provider references |
 | `relay log --json` | Export the same trace as one JSON object, ordered by revision |
-| `relay status` | Inspect the current job and check for changes since approval |
+| `relay status` | Inspect the job, compare the checkout with the saved patch and see how to continue |
 | `relay status --watch` | Follow progress from another terminal. Closing this view leaves the job running |
 | `relay status --json` | Get machine-readable status |
 | `relay resume` | Continue the same paused job |

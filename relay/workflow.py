@@ -10,6 +10,14 @@ from .model import TERMINAL, Job, Stop, elapsed_ms
 log = logging.getLogger(__name__)
 
 
+def failure_message(exc):
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "Command timed out."
+    if isinstance(exc, KeyboardInterrupt):
+        return "Interrupted. No automatic continuation."
+    return str(exc) or type(exc).__name__
+
+
 def failure_code(exc, job):
     if isinstance(exc, KeyboardInterrupt):
         return "interrupted"
@@ -25,7 +33,6 @@ class Coordinator:
         self.db, self.job = db, job
         self.workspace, self.emit = workspace, emit
         self.conversation = Conversation(db.messages)
-        self.checked_patch = None  # Only reuse a successful check from this run.
         self.duration_ms = None
         self.started = None
 
@@ -56,7 +63,8 @@ class Coordinator:
             attempt.id if attempt else "-",
             trace.get("error") or "-",
         )
-        self.emit(note)
+        if kind != "paused":  # The CLI reports the original exception once.
+            self.emit(note)
         return self.job
 
     def inspect(self):
@@ -91,7 +99,6 @@ class Coordinator:
         token = job.pending.id
         code, tail, filename = self.timed(self.workspace.check, job.check, job.round, token, timeout)
         self.inspect()
-        self.checked_patch = None if code else job.patch
         self.save(
             job.checked(token, code, tail),
             "check_failed" if code else "checked",
@@ -116,7 +123,7 @@ class Coordinator:
 
         if reply["signal"] == Signal.BLOCKED:
             self.save(job.block(token, message, key), "blocked", message, **event)
-            raise Stop('A decision is required. Use relay resume --answer "your decision".')
+            raise Stop("A decision is required.")
         if reply["signal"] == Signal.FAILED:
             self.save(job.fail(token, message, key), "failed", message, error="agent_failure", **event)
             raise Stop(f"{name} reported a failure. No handoff.")
@@ -127,9 +134,7 @@ class Coordinator:
             reply["signal"] = Signal.HANDOFF
             message = "Approval withheld because the check failed.\n" + message
 
-        self.save(
-            job.handoff(token, key, checked_patch=self.checked_patch), "handoff", message, **event
-        )
+        self.save(job.handoff(token, key), "handoff", message, **event)
         return current, None
 
     def run(self, pair, *, rounds, timeout):
@@ -146,10 +151,7 @@ class Coordinator:
                 patch = self.inspect()
                 while True:
                     if self.job.phase == "execute" and self.job.round >= limit:
-                        raise Stop(
-                            "Round limit reached. Use relay resume to continue this task.",
-                            category="round_limit",
-                        )
+                        raise Stop("Round limit reached.", category="round_limit")
                     if self.job.phase == "check":
                         self.check(timeout)
                         continue
@@ -161,12 +163,10 @@ class Coordinator:
             approved, event = approval
             self.save(approved, "approved", approved.reason or "Approved", **event)
         except (Exception, KeyboardInterrupt) as exc:
-            if self.job.phase not in TERMINAL and not self.job.paused:
-                reason = (
-                    "Command timed out"
-                    if isinstance(exc, subprocess.TimeoutExpired)
-                    else str(exc) or "Interrupted"
-                )
+            if self.job.phase in TERMINAL or self.job.paused:
+                raise
+            reason = failure_message(exc)
+            try:
                 self.save(
                     self.job.pause(reason),
                     "paused",
@@ -175,4 +175,6 @@ class Coordinator:
                     exit_code=getattr(exc, "exit_code", None),
                     **pair.failure_details(self.job.outstanding),
                 )
+            except Exception as secondary:
+                exc.add_note(f"Warning   Could not save the pause ({failure_message(secondary)}).")
             raise

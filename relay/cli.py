@@ -8,17 +8,17 @@ import shlex
 import shutil
 import signal
 import sqlite3
-import subprocess
 import sys
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 from . import __version__
 from .model import PEER, TERMINAL, Job, Models, Stop
 from .providers.doctor import doctor
 from .providers.pair import Pair
 from .storage import Journal
-from .terminal import read_only, report, say, stream
-from .workflow import Coordinator
+from .terminal import checkout_state, next_step, read_only, report, say, stream
+from .workflow import Coordinator, failure_message
 from .workspace import LocalWorkspace, git, locked, starting_point
 
 
@@ -137,16 +137,19 @@ def dispatch(args, simulator=None):
             job = db.create(job)
 
         coordinator = Coordinator(db, job, LocalWorkspace(folder, fd), stream)
-        if not new:
-            coordinator.resume(answer=args.answer, retry=args.retry, keep_edits=args.keep_edits)
-        say("Task   " + job.task)
-        if simulator is None:
-            say(f"Run    {folder}")
         try:
+            if not new:
+                coordinator.resume(answer=args.answer, retry=args.retry, keep_edits=args.keep_edits)
+            say("Task   " + job.task)
+            if simulator is None:
+                say(f"Run    {folder}")
             pair = Pair(coordinator.job, folder, args.timeout, fd, simulator)
             coordinator.run(pair, rounds=args.rounds, timeout=args.timeout)
-        except (Exception, KeyboardInterrupt):
-            report(db.current())
+        except (Exception, KeyboardInterrupt) as exc:
+            # Avoid a second database read when saving the pause may itself have failed.
+            state = coordinator.job
+            if state.phase not in TERMINAL:
+                exc.add_note("Next   " + next_step(state, checkout_state(home, state)))
             raise
         ending = (
             "Simulation finished. No provider calls."
@@ -194,12 +197,18 @@ def cli():
     signal.signal(signal.SIGTERM, interrupt)
     try:
         return main()
-    except KeyboardInterrupt:
-        say("Interrupted. No automatic continuation.")
-        return 130
-    except subprocess.TimeoutExpired:
-        say("STOPPED    Command timed out.")
-        return 1
-    except (Stop, OSError, ValueError, KeyError, sqlite3.Error) as exc:
-        say(f"STOPPED    {exc}")
+    except (
+        KeyboardInterrupt,
+        TimeoutExpired,
+        Stop,
+        OSError,
+        ValueError,
+        KeyError,
+        sqlite3.Error,
+    ) as exc:
+        say(f"STOPPED    {failure_message(exc)}")
+        for note in getattr(exc, "__notes__", ()):
+            say(f"  {note}")
+        if isinstance(exc, KeyboardInterrupt):
+            return 130
         return 2 if isinstance(exc, Stop) else 1

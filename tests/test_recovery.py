@@ -2,9 +2,11 @@
 
 import json
 import shlex
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 
 import support as t
 
@@ -47,7 +49,9 @@ class Recovery(t.Sandbox):
     def test_mid_write(self):
         interrupt_case(self, "hold_writer")
         self.assertIn("side effects", self.relay("resume", code=2))
-        self.assertIn("Edits found", self.relay("resume", "--retry", code=2))
+        out = self.relay("resume", "--retry", code=2)
+        self.assertIn("Edits found", out)
+        self.assertIn("relay resume --retry --keep-edits", out)
         self.assertEqual(self.calls(), ["codex execute 1"])
         self.relay("resume", "--retry", "--keep-edits", case="recovered")
         self.assertEqual(self.calls(), ["codex execute 1", "codex execute 2", "claude review 2"])
@@ -88,6 +92,74 @@ class Recovery(t.Sandbox):
         self.relay("resume", "--answer", "Use zero.", case="valid")
         self.assertNotIn("blocked_role", self.state())
         self.assertEqual(self.calls(), ["claude execute 1", "codex review 1", "codex review 1"])
+
+    def test_resumed_review_rechecks_before_accepting_approval(self):
+        # The environment changes while Git still sees the exact same patch.
+        check = shlex.join(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; import sys; sys.exit(9 if Path('.git/now-fails').exists() else 0)",
+            ]
+        )
+        self.relay("codex", t.TASK, "--check", check, case="bad_json", code=2)
+        patch = self.state()["patch"]
+        self.assertEqual(self.state()["evidence"]["exit_code"], 0)
+        (self.repo / ".git/now-fails").touch()
+        out = self.relay("resume", "--rounds", "1", case="valid", code=2)
+        self.assertIn("Approval withheld", out)
+        prompts = [
+            json.loads(line)["text"] for line in (self.repo / ".git/prompts").read_text().splitlines()
+        ]
+        self.assertIn("User check exited 9", prompts[2])
+        self.assertIn("User check exited 9", prompts[3])
+        events = json.loads(self.relay("log", "--json"))["events"]
+        actions = [e for e in events if e["kind"] == "dispatch"]
+        self.assertEqual([e["action"] for e in actions[3:6]], ["check", "review", "execute"])
+        self.assertEqual(actions[3]["patch"], patch)
+        self.assertNotIn("APPROVED", self.relay("chat"))
+
+    def test_answer_to_reviewer_rechecks_without_repeating_writer(self):
+        check = shlex.join([sys.executable, "-c", "open('.git/checks','a').write('x')"])
+        self.relay("claude", t.TASK, "--check", check, case="blocked_review", code=2)
+        self.relay("resume", "--answer", "Use zero.", case="valid")
+        self.assertEqual((self.repo / ".git/checks").read_text(), "xx")
+        self.assertEqual(self.calls(), ["claude execute 1", "codex review 1", "codex review 1"])
+        self.assertEqual(self.relay("chat").count("Use zero."), 1)
+
+    def test_pause_write_failure_preserves_provider_error_and_pending_writer(self):
+        self.relay("codex", t.TASK, "--rounds", "1", code=2)
+        with closing(sqlite3.connect(self.home / "runs.sqlite3")) as db:
+            db.execute("""CREATE TRIGGER refuse_pause BEFORE INSERT ON events WHEN NEW.kind='paused'
+                          BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END""")
+            out = self.relay("resume", case="fail", code=2)
+            self.assertEqual(out.count("codex exited with code 7"), 1)
+            self.assertIn("Could not save the pause (journal unavailable)", out)
+            self.assertLess(out.index("code 7"), out.index("journal unavailable"))
+            self.assertIn("--retry", out)
+            self.assertEqual(self.state()["pending"]["action"], "execute")
+            db.execute("DROP TRIGGER refuse_pause")
+        self.assertIn("side effects", self.relay("resume", code=2))
+        self.relay("resume", "--retry", case="valid")
+        self.assertEqual(self.state()["phase"], "done")
+
+    def test_changed_review_gives_actionable_advice_until_patch_is_restored(self):
+        out = self.relay("codex", t.TASK, case="mutate", code=2)
+        status = json.loads(self.relay("status", "--json"))
+        self.assertEqual(status["checkout"], "changed")
+        self.assertIn("relay abandon", status["next_step"])
+        for text in (out, self.relay("status"), self.relay("resume", code=2)):
+            self.assertEqual(text.count("Files changed outside"), 1)
+            self.assertIn("git diff", text)
+            self.assertIn("relay abandon", text)
+            self.assertNotIn("Next   relay resume", text)
+        self.assertEqual(self.calls(), ["codex execute 1", "claude review 1"])
+        target = self.repo / "mean.py"
+        self.assertIn("Reviewer changed", target.read_text())
+        target.write_text("def mean(xs):\n    return sum(xs) / len(xs)\n")
+        self.assertIn("Next   relay resume", self.relay("status"))
+        self.relay("resume", case="valid")
+        self.assertEqual(self.calls(), ["codex execute 1", "claude review 1", "claude review 1"])
 
     def test_private_trace_and_debug_output(self):
         token = "PRIVATE-TRACE-CANARY"
