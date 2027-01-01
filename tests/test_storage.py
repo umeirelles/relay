@@ -93,6 +93,34 @@ class JournalTests(unittest.TestCase):
         job = self.store.save(job.resume(job.patch), "resumed", "ready")
         self.assertFalse(self.store.current().paused)
 
+    def test_trace_excludes_free_text_and_raw_provider_ids(self):
+        marker = "PRIVATE-CONTENT"
+        current = self.store.save(
+            self.job,
+            "handoff",
+            marker,
+            receipt=dict(provider="codex", session=marker, request=marker, pid=7),
+            result=dict(signal="HANDOFF", message=marker),
+        )
+        event = list(self.store.timeline(current))[-1]
+        self.assertNotIn(marker, str(event))
+        self.assertEqual(event["pid"], 7)
+        self.assertEqual(len(event["session"]), 16)
+        self.assertEqual(len(event["request"]), 16)
+        self.assertEqual(self.store.messages(current)[0]["message"], marker)
+
+    def test_legacy_log_is_read_only_until_next_write(self):
+        self.store.db.execute("ALTER TABLE events DROP COLUMN trace")
+        reader = Journal(self.root, readonly=True)
+        self.addCleanup(reader.close)
+        self.assertFalse(reader.has_trace)
+        self.assertEqual(next(reader.timeline(self.job))["kind"], "created")
+        writer = Journal(self.root)
+        self.addCleanup(writer.close)
+        saved = writer.save(self.job.begin(), "dispatch", "pending", trace={"duration_ms": 10})
+        self.assertEqual(list(writer.timeline(saved))[-1]["duration_ms"], 10)
+        self.assertEqual(writer.current(), saved)
+
     def test_unknown_schema_refused(self):
         self.store.db.execute("PRAGMA user_version=200")
         with self.assertRaisesRegex(Stop, "Unsupported journal"):

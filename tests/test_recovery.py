@@ -68,7 +68,13 @@ class Recovery(t.Sandbox):
                 "p=Path('.git/checked'); first=not p.exists(); p.touch(); time.sleep(5 if first else 0)",
             ]
         )
-        self.relay("codex", t.TASK, "--check", command, "--timeout", "2", case="valid", code=1)
+        out = self.relay("codex", t.TASK, "--check", command, "--timeout", "2", case="valid", code=1)
+        self.assertNotIn(".git/checked", out)
+        failure = json.loads(self.relay("log", "--json"))["events"][-1]
+        self.assertEqual(failure["error"], "check_timeout")
+        self.assertEqual(failure["action"], "check")
+        self.assertNotIn("provider", failure)
+        self.assertGreaterEqual(failure["duration_ms"], 1900)
         self.assertIn("side effects", self.relay("resume", code=2))
         self.assertIn(
             "Only an interrupted writer", self.relay("resume", "--retry", "--keep-edits", code=2)
@@ -83,10 +89,49 @@ class Recovery(t.Sandbox):
         self.assertNotIn("blocked_role", self.state())
         self.assertEqual(self.calls(), ["claude execute 1", "codex review 1", "codex review 1"])
 
+    def test_private_trace_and_debug_output(self):
+        token = "PRIVATE-TRACE-CANARY"
+        check = shlex.join([sys.executable, "-c", f"print('{token}')"])
+        run = subprocess.run(
+            [sys.executable, "-B", t.CLI, "--debug", "codex", token, "--check", check],
+            cwd=self.repo,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=True,
+        )
+        self.assertIn("codex started", run.stderr)
+        self.assertIn("claude cleanup", run.stderr)
+        self.assertNotIn("DEBUG", run.stdout)
+        raw = self.relay("log", "--json")
+        verbose = self.relay("log", "--verbose")
+        self.assertIn("attempt=", verbose)
+        for output in (self.relay("log"), verbose, raw, run.stderr):
+            for text in (token, "Implementation 1", "empty list", "mean.py", "def mean"):
+                self.assertNotIn(text, output)
+        data = json.loads(raw)
+        self.assertEqual(data["job"], self.state()["id"])
+        self.assertEqual(data["status"], "APPROVED")
+        self.assertGreater(data["measured_ms"], 0)
+        events = data["events"]
+        self.assertEqual([e["rev"] for e in events], list(range(len(events))))
+        sessions = events[1]["sessions"]
+        self.assertEqual([s["provider"] for s in sessions], ["codex", "claude"])
+        starts = {e["attempt"]: e for e in events if e["kind"] == "dispatch"}
+        self.assertEqual(len(starts), 6)
+        for e in events:
+            if e["kind"] in ("checked", "handoff", "approved"):
+                self.assertEqual(e["action"], starts.pop(e["attempt"])["action"])
+                self.assertGreaterEqual(e["duration_ms"], 0)
+        self.assertFalse(starts)
+
     def test_status_and_log(self):
         self.relay("claude", t.TASK)
         log = self.relay("log")
-        self.assertIn("empty list", log)
+        self.assertIn("Approved", log)
+        self.assertNotIn("empty list", log)
+        self.assertIn("empty list", self.relay("chat"))
         data = json.loads(self.relay("status", "--json"))
         self.assertEqual(data["checkout"], "same")
         self.assertEqual(data["status"], "APPROVED")

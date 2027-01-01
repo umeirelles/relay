@@ -5,7 +5,7 @@ import sqlite3
 import time
 from dataclasses import asdict, replace
 
-from relay.model import Attempt, Evidence, Job, Message, Models, Stop
+from relay.model import Attempt, Evidence, Job, Message, Models, Stop, reference
 
 # The constant key in one_active gives all unfinished jobs a single slot per checkout.
 SCHEMA = """
@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS events (
     job TEXT NOT NULL REFERENCES jobs(id), rev INTEGER NOT NULL,
     kind TEXT NOT NULL, at REAL NOT NULL, round INTEGER NOT NULL,
     note TEXT NOT NULL, attempt TEXT, patch TEXT NOT NULL,
-    sender TEXT, signal TEXT, message TEXT, session TEXT, request TEXT, pid INTEGER,
+    sender TEXT, signal TEXT, message TEXT, session TEXT, request TEXT, pid INTEGER, trace TEXT,
     PRIMARY KEY(job,rev)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS one_reply ON events(job,sender,session,request)
@@ -32,6 +32,12 @@ def prepare(db, readonly):
         db.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version=1;\nCOMMIT;")
     elif version != 1:
         raise Stop("Unsupported journal version. Open it with the matching Relay version.")
+    # The optional column keeps 0.5 readers and writers compatible. A log query never migrates.
+    if not any(row[1] == "trace" for row in db.execute("PRAGMA table_info(events)")):
+        if readonly:
+            return False
+        db.execute("ALTER TABLE events ADD COLUMN trace TEXT")
+    return True
 
 
 def serialize(job: Job):
@@ -71,7 +77,7 @@ class Journal:
         if not readonly:
             self.db.execute("PRAGMA synchronous=FULL")
         try:
-            prepare(self.db, readonly)
+            self.has_trace = prepare(self.db, readonly)
         except BaseException:
             self.close()
             raise
@@ -92,6 +98,25 @@ class Journal:
         )
         return [dict(row) for row in rows]
 
+    def timeline(self, job):
+        """Keep conversation text, free-form errors and command output out of shareable logs."""
+        trace = "trace" if self.has_trace else "NULL AS trace"
+        rows = self.db.execute(
+            f"""SELECT rev,at,round,kind,attempt,patch,sender,session,request,pid,{trace}
+                FROM events WHERE job=? AND rev<=? ORDER BY rev""",
+            (job.id, job.rev),
+        )
+        for row in rows:
+            event = dict(row)
+            metadata = json.loads(event.pop("trace") or "{}")
+            sender = event.pop("sender")
+            if sender:
+                event["provider"] = sender
+            for key in ("session", "request"):
+                event[key] = reference(event[key])
+            event.update(metadata)
+            yield {k: v for k, v in event.items() if v is not None}
+
     def messages(self, state, *, after=-1) -> list[Message]:
         """A revision cursor avoids rescanning the conversation on every live turn."""
         rows = self.db.execute(
@@ -110,7 +135,7 @@ class Journal:
             self._event(job, "created", "Task recorded")
         return job
 
-    def save(self, job: Job, kind, note, *, attempt=None, receipt=None, result=None) -> Job:
+    def save(self, job: Job, kind, note, *, attempt=None, receipt=None, result=None, trace=None) -> Job:
         """A stale revision or duplicate provider reply rolls back the entire transition."""
         saved = replace(job, rev=job.rev + 1, updated=time.time())
         with self.db:
@@ -121,17 +146,19 @@ class Journal:
             )
             if row.rowcount != 1:
                 raise Stop("Stale job revision. Reload the current task.")
-            self._event(saved, kind, note, attempt, receipt, result)
+            self._event(saved, kind, note, attempt, receipt, result, trace)
         return saved
 
-    def _event(self, job, kind, note, attempt=None, receipt=None, result=None):
+    def _event(self, job, kind, note, attempt=None, receipt=None, result=None, trace=None):
         receipt = receipt or {}
         result = result or {}
+        if attempt:
+            trace = dict(trace or {}, action=attempt.action)
         try:
             self.db.execute(
                 """INSERT INTO events(job,rev,kind,at,round,note,attempt,patch,
-                   sender,signal,message,session,request,pid)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   sender,signal,message,session,request,pid,trace)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     job.id,
                     job.rev,
@@ -147,6 +174,7 @@ class Journal:
                     receipt.get("session"),
                     receipt.get("request"),
                     receipt.get("pid"),
+                    json.dumps(trace) if trace else None,
                 ),
             )
         except sqlite3.IntegrityError as exc:

@@ -29,6 +29,8 @@ class Codex(Session):
 
     async def rpc(self, method, params, early=None):
         request_id = str(uuid.uuid4())
+        if method == "turn/start":
+            self._request = request_id
         await self.send({"id": request_id, "method": method, "params": params})
         while True:
             frame = await self.read()
@@ -80,6 +82,7 @@ class Codex(Session):
             early,
         )
         turn_id = identity(response["turn"]["id"], "Codex turn ID")
+        self._request = turn_id
         answer = None
         has_final = False
         while True:

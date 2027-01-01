@@ -1,6 +1,7 @@
 """End-to-end tests for one isolated Git job with scripted providers."""
 
 import fcntl
+import json
 import os
 import shlex
 import sqlite3
@@ -187,6 +188,10 @@ class Checkout(Sandbox):
 
     def test_unconfirmed_sandbox_stops_before_writer(self):
         self.assertIn("sandbox", self.relay("claude", TASK, case="writable", code=2))
+        failure = json.loads(self.relay("log", "--json"))["events"][-1]
+        self.assertEqual(failure["provider"], "codex")
+        self.assertEqual(failure["error"], "provider_startup")
+        self.assertEqual(failure["sessions"][0]["provider"], "claude")
         self.assertEqual(self.calls(), [])
 
     def test_abandon_does_not_delete_files_or_repeat_work(self):
@@ -218,17 +223,38 @@ class Checkout(Sandbox):
 
     def test_failed_cli(self):
         self.assertIn("code 7", self.relay("codex", TASK, case="fail", code=2))
+        failure = json.loads(self.relay("log", "--json"))["events"][-1]
+        self.assertEqual((failure["error"], failure["exit_code"]), ("provider_exit", 7))
         self.assertEqual(self.calls(), ["codex execute 1"])
 
     def test_timeout(self):
         self.assertIn("timed out", self.relay("codex", TASK, "--timeout", "1", case="timeout", code=2))
+        events = json.loads(self.relay("log", "--json"))["events"]
+        failure = events[-1]
+        self.assertEqual(failure["error"], "provider_timeout")
+        self.assertEqual(failure["level"], "ERROR")
+        self.assertEqual(failure["provider"], "codex")
+        self.assertEqual(failure["session"], events[1]["sessions"][0]["session"])
+        self.assertEqual(failure["attempt"], events[-2]["attempt"])
+        self.assertTrue(failure["request"])
+        self.assertGreaterEqual(failure["duration_ms"], 900)
+        self.assertGreater(failure["pid"], 0)
+        self.assertNotIn("CODEX", self.relay("chat"))
         self.assertEqual(self.calls(), ["codex execute 1"])
 
     def test_invalid_approval_can_retry_review_only(self):
         self.relay("codex", TASK, case="bad_json", code=2)
+        failure = json.loads(self.relay("log", "--json"))["events"][-1]
+        self.assertEqual(failure["provider"], "claude")
+        self.assertEqual(failure["error"], "provider_protocol")
+        self.assertTrue(failure["request"])
         self.assertEqual(self.state()["phase"], "review")
         self.relay("resume", case="valid")
         self.assertEqual(self.calls(), ["codex execute 1", "claude review 1", "claude review 1"])
+        events = json.loads(self.relay("log", "--json"))["events"]
+        self.assertEqual(events[-1]["kind"], "approved")
+        self.assertNotEqual(failure["attempt"], events[-1]["attempt"])
+        self.assertEqual(sum("run_ms" in e for e in events), 2)
 
     def test_test_command_cannot_change_patch(self):
         check = shlex.join([sys.executable, "-c", "open('mean.py','w').write('changed')"])

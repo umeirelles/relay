@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import logging
 import os
 import shlex
 import shutil
@@ -33,6 +34,7 @@ def parse():
         prog="relay", description="One coding task. The selected agent executes and its peer reviews."
     )
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Git checkout or a subdirectory")
+    parser.add_argument("--debug", action="store_true", help="write live Relay diagnostics to stderr")
     parser.add_argument("--plain", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"Relay {__version__} preview")
     groups = parser.add_subparsers(dest="action", required=True)
@@ -45,7 +47,12 @@ def parse():
         "--watch", action="store_true", help="follow a running job without controlling it"
     )
     groups.add_parser("chat", help="read the latest task conversation")
-    groups.add_parser("log", help="show the latest job's recorded transitions")
+    timeline = groups.add_parser("log", help="show the latest job's execution timeline")
+    detail = timeline.add_mutually_exclusive_group()
+    detail.add_argument("--json", action="store_true", help="export structured trace metadata")
+    detail.add_argument(
+        "--verbose", action="store_true", help="include attempt and provider identifiers"
+    )
     demo = groups.add_parser("demo", help="watch a simulated two-round job offline")
     demo.add_argument("writer", nargs="?", choices=PEER, default="codex")
     demo.add_argument("--fast", action="store_true", help="omit the demo pacing")
@@ -156,6 +163,13 @@ def main():
         simulate(*sys.argv[2:4], sys.argv[4:])
         return 0
     args = parse()
+    if args.debug:
+        logger = logging.getLogger("relay")
+        logger.setLevel(logging.DEBUG)
+        logger.propagate = False
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s DEBUG %(message)s", "%H:%M:%S"))
+        logger.addHandler(handler)
     if args.action == "doctor":
         return 0 if doctor(say) else 1
     if args.action == "demo":
@@ -183,6 +197,9 @@ def cli():
     except KeyboardInterrupt:
         say("Interrupted. No automatic continuation.")
         return 130
-    except (Stop, OSError, ValueError, KeyError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired:
+        say("STOPPED    Command timed out.")
+        return 1
+    except (Stop, OSError, ValueError, KeyError, sqlite3.Error) as exc:
         say(f"STOPPED    {exc}")
         return 2 if isinstance(exc, Stop) else 1

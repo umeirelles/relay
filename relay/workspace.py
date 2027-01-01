@@ -18,7 +18,9 @@ MAX_PATCH = 240_000
 def git(*args, env=None):
     p = sp.run(["git", *args], capture_output=True, env=env, timeout=120)
     if p.returncode:
-        raise Stop(p.stderr.decode(errors="replace").strip() or f"git {args[0]} failed")
+        raise Stop(
+            p.stderr.decode(errors="replace").strip() or f"git {args[0]} failed", category="git_error"
+        )
     return p.stdout
 
 
@@ -48,7 +50,9 @@ def checkout():
         if entry.startswith(b"? "):
             new_files = True
         elif not entry.startswith(b"1 ."):
-            raise Stop("The staging area changed. Inspect it before continuing.")
+            raise Stop(
+                "The staging area changed. Inspect it before continuing.", category="checkout_changed"
+            )
     oid, branch = headers.get(b"branch.oid"), headers.get(b"branch.head")
     if not oid or oid == b"(initial)" or not branch:
         raise Stop("Start from a Git checkout with an existing commit.")
@@ -66,7 +70,10 @@ def snapshot(home, original):
     """Only new files need an auxiliary index. Never stage anything in the user's index."""
     base, changed, new_files = checkout()
     if base != original:
-        raise Stop("The branch or HEAD changed. Inspect the checkout before continuing.")
+        raise Stop(
+            "The branch or HEAD changed. Inspect the checkout before continuing.",
+            category="checkout_changed",
+        )
     if not changed:
         return EMPTY, ""
     flags = (
@@ -89,15 +96,21 @@ def snapshot(home, original):
     else:
         patch = git("diff", *flags)
     if len(patch) > MAX_PATCH:
-        raise Stop(f"Patch exceeds {MAX_PATCH:,} bytes. Split the task for a complete review.")
+        raise Stop(
+            f"Patch exceeds {MAX_PATCH:,} bytes. Split the task for a complete review.",
+            category="unsupported_patch",
+        )
     if re.search(rb"^Binary files .* differ$", patch, re.M):
-        raise Stop("Binary change detected. This version reviews text patches only.")
+        raise Stop(
+            "Binary change detected. This version reviews text patches only.",
+            category="unsupported_patch",
+        )
     if re.search(rb"^(?:new file mode |deleted file mode |index .* )160000$", patch, re.M):
-        raise Stop("Submodule change detected. Review it separately.")
+        raise Stop("Submodule change detected. Review it separately.", category="unsupported_patch")
     try:
         return hashlib.sha256(patch).hexdigest(), patch.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise Stop("This version reviews UTF-8 patches only.") from exc
+        raise Stop("This version reviews UTF-8 patches only.", category="unsupported_patch") from exc
 
 
 @contextlib.contextmanager

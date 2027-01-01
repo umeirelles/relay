@@ -49,7 +49,9 @@ The terminal shows the conversation as each turn finishes. Ordinary text passes 
 | Command | Use |
 |---|---|
 | `relay chat` | Read the accepted conversation. Redirect stdout to save a copy |
-| `relay log` | Inspect the event timeline |
+| `relay log` | See the latest job’s turns, checks, outcomes and timing |
+| `relay log --verbose` | Add revision, attempt, process and patch IDs plus provider references |
+| `relay log --json` | Export the same trace as one JSON object, ordered by revision |
 | `relay status` | Inspect the current job and check for changes since approval |
 | `relay status --watch` | Follow progress from another terminal. Closing this view leaves the job running |
 | `relay status --json` | Get machine-readable status |
@@ -58,6 +60,14 @@ The terminal shows the conversation as each turn finishes. Ordinary text passes 
 | `relay abandon` | Close an unfinished job without deleting files |
 
 Ctrl-C stops the owning invocation. After an uncertain writer or check, inspect its effects before `relay resume --retry`. Add `--keep-edits` only to adopt an interrupted writer's partial changes. An unfinished review may be retried against the same patch. Recovery starts new CLI conversations with the original task, accepted messages and relevant checkout evidence. Private model state is unavailable after exit.
+
+### Troubleshooting
+
+Use `relay --debug codex "Fix the parser"` or `relay --debug resume` to send live process and event diagnostics to stderr. Normal output still contains the task and conversation. The debug stream includes provider startup and cleanup, even when a turn fails.
+
+`relay log --json` groups events under a job ID. Match dispatches to outcomes by `attempt`. A retry gets a fresh ID. `duration_ms` measures each provider call or check with a monotonic clock. `measured_ms` sums recorded runs, excluding time waiting for you to resume. A hard kill may leave only a dispatch. Older journals remain readable without inventing missing timings.
+
+All three log views omit task text, replies, commands, check output and raw errors. Session and request references are short fingerprints. Use `relay chat` for the conversation. The local journal, provider stderr and check files still contain private content and stay in the checkout’s Git metadata. Relay does not upload or automatically prune these files.
 
 ## Boundaries
 

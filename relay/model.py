@@ -15,6 +15,20 @@ Phase = Literal["execute", "check", "review", "blocked", "done", "abandoned"]
 class Stop(Exception):
     """A controlled stop leaves the working files and durable job available."""
 
+    def __init__(self, message, *, category=None, exit_code=None):
+        super().__init__(message)
+        self.category = category
+        self.exit_code = exit_code
+
+
+def elapsed_ms(start):
+    return round((time.monotonic() - start) * 1000, 2)
+
+
+def reference(value):
+    """Provider identifiers are external input. Export only a stable, short fingerprint."""
+    return sha256(value.encode(errors="replace")).hexdigest()[:16] if value else None
+
 
 class Receipt(TypedDict):
     provider: str
@@ -102,7 +116,8 @@ class Job:
     def verify_patch(self, patch):
         if patch != self.patch:
             raise Stop(
-                "Files changed outside the executor turn. Inspect the checkout before continuing."
+                "Files changed outside the executor turn. Inspect the checkout before continuing.",
+                category="checkout_changed",
             )
 
     def begin(self):

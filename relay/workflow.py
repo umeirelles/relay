@@ -1,7 +1,23 @@
 """Run one job. Publish a transition only after the journal commits it."""
 
+import logging
+import subprocess
+import time
+
 from .conversation import Conversation, Signal, parse_reply
-from .model import TERMINAL, Job, Stop
+from .model import TERMINAL, Job, Stop, elapsed_ms
+
+log = logging.getLogger(__name__)
+
+
+def failure_code(exc, job):
+    if isinstance(exc, KeyboardInterrupt):
+        return "interrupted"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "check_timeout" if job.outstanding == "check" else "git_timeout"
+    if isinstance(exc, Stop):
+        return exc.category or ("invalid_reply" if job.pending else "stopped")
+    return "io_error" if isinstance(exc, OSError) else "internal_error"
 
 
 class Coordinator:
@@ -10,11 +26,36 @@ class Coordinator:
         self.workspace, self.emit = workspace, emit
         self.conversation = Conversation(db.messages)
         self.checked_patch = None  # Only reuse a successful check from this run.
+        self.duration_ms = None
+        self.started = None
 
-    def save(self, job, kind, note, **event):
+    def timed(self, operation, *args):
+        start = time.monotonic()
+        try:
+            return operation(*args)
+        finally:
+            # Capture failures too, before provider cleanup or a later resume can skew the timing.
+            self.duration_ms = elapsed_ms(start)
+
+    def save(self, job, kind, note, *, receipt=None, result=None, **trace):
         # Dispatch creates the attempt and completion clears it. Both events need its ID.
         attempt = job.pending or self.job.pending
-        self.job = self.db.save(job, kind, note, attempt=attempt, **event)
+        if self.duration_ms is not None:
+            trace["duration_ms"] = self.duration_ms
+        if self.started is not None and kind in ("approved", "blocked", "failed", "paused"):
+            trace["run_ms"] = elapsed_ms(self.started)
+        self.job = self.db.save(
+            job, kind, note, attempt=attempt, receipt=receipt, result=result, trace=trace
+        )
+        self.duration_ms = None
+        log.debug(
+            "job=%s rev=%s event=%s attempt=%s error=%s",
+            job.id,
+            self.job.rev,
+            kind,
+            attempt.id if attempt else "-",
+            trace.get("error") or "-",
+        )
         self.emit(note)
         return self.job
 
@@ -48,13 +89,15 @@ class Coordinator:
     def check(self, timeout):
         job = self.save(self.job.begin(), "dispatch", "Running check")
         token = job.pending.id
-        code, tail, log = self.workspace.check(job.check, job.round, token, timeout)
+        code, tail, filename = self.timed(self.workspace.check, job.check, job.round, token, timeout)
         self.inspect()
         self.checked_patch = None if code else job.patch
         self.save(
             job.checked(token, code, tail),
             "check_failed" if code else "checked",
-            f"Check FAILED   ·   exit {code}   ·   {log}" if code else "Check PASSED",
+            f"Check FAILED   ·   exit {code}   ·   {filename}" if code else "Check PASSED",
+            exit_code=code,
+            error="check_failed" if code else None,
         )
 
     def turn(self, pair, patch):
@@ -65,7 +108,7 @@ class Coordinator:
         # Persist the attempt before sending so recovery can detect a crash during an edit.
         job = self.save(job, "dispatch", f"\n{name}   ·   {role}   ·   round {job.round}")
         token = job.pending.id
-        text, receipt = pair.send(name, prompt)
+        text, receipt = self.timed(pair.send, name, prompt)
         reply = parse_reply(role, text)
         key, current = self.workspace.snapshot(job.base)
         message = reply["message"]
@@ -75,11 +118,12 @@ class Coordinator:
             self.save(job.block(token, message, key), "blocked", message, **event)
             raise Stop('A decision is required. Use relay resume --answer "your decision".')
         if reply["signal"] == Signal.FAILED:
-            self.save(job.fail(token, message, key), "failed", message, **event)
+            self.save(job.fail(token, message, key), "failed", message, error="agent_failure", **event)
             raise Stop(f"{name} reported a failure. No handoff.")
         if reply["signal"] == Signal.APPROVED:
             if job.check_result in (None, 0):
                 return current, (job.approve(token, message, key), event)
+            event["error"] = "approval_withheld"
             reply["signal"] = Signal.HANDOFF
             message = "Approval withheld because the check failed.\n" + message
 
@@ -90,17 +134,22 @@ class Coordinator:
 
     def run(self, pair, *, rounds, timeout):
         limit = self.job.round + rounds
+        self.started = time.monotonic()
         try:
             with pair:
                 self.save(
                     self.job,
                     "connected",
                     f"{self.job.executor} executes   ·   {self.job.reviewer} reviews",
+                    sessions=pair.sessions,
                 )
                 patch = self.inspect()
                 while True:
                     if self.job.phase == "execute" and self.job.round >= limit:
-                        raise Stop("Round limit reached. Use relay resume to continue this task.")
+                        raise Stop(
+                            "Round limit reached. Use relay resume to continue this task.",
+                            category="round_limit",
+                        )
                     if self.job.phase == "check":
                         self.check(timeout)
                         continue
@@ -113,6 +162,17 @@ class Coordinator:
             self.save(approved, "approved", approved.reason or "Approved", **event)
         except (Exception, KeyboardInterrupt) as exc:
             if self.job.phase not in TERMINAL and not self.job.paused:
-                reason = str(exc) or "Interrupted"
-                self.save(self.job.pause(reason), "paused", reason)
+                reason = (
+                    "Command timed out"
+                    if isinstance(exc, subprocess.TimeoutExpired)
+                    else str(exc) or "Interrupted"
+                )
+                self.save(
+                    self.job.pause(reason),
+                    "paused",
+                    reason,
+                    error=failure_code(exc, self.job),
+                    exit_code=getattr(exc, "exit_code", None),
+                    **pair.failure_details(self.job.outstanding),
+                )
             raise

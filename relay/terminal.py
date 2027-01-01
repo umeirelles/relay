@@ -108,19 +108,92 @@ def transcript(job, messages):
         stream(msg["message"])
 
 
+def level(event):
+    if event.get("error") in ("round_limit", "interrupted", "approval_withheld"):
+        return "WARNING"
+    if event.get("error") or event["kind"] in ("failed", "check_failed"):
+        return "ERROR"
+    return "WARNING" if event["kind"] in ("blocked", "paused", "abandoned") else "INFO"
+
+
+def timeline(args, db, job, active):
+    events = list(db.timeline(job))
+    for event in events:
+        event["level"] = level(event)
+        action = event.get("action")
+        if action in ("execute", "review"):
+            event.setdefault("provider", job.executor if action == "execute" else job.reviewer)
+
+    status = badge(job, active)
+    measured = round(sum(e.get("run_ms", 0) for e in events), 2)
+    if args.json:
+        summary = dict(
+            job=job.id,
+            executor=job.executor,
+            reviewer=job.reviewer,
+            status=status,
+            phase=job.phase,
+            rounds=job.round,
+            handoffs=job.handoffs,
+            measured_ms=measured,
+        )
+        print(json.dumps({**summary, "events": events}))
+        return
+
+    say(f"RELAY    /    {job.id}    ·    {job.executor} executes   →   {job.reviewer} reviews")
+    for event in events:
+        stamp = time.strftime("%H:%M:%S", time.localtime(event["at"]))
+        kind = event["kind"]
+        action = event.get("action")
+        label = kind.replace("_", " ").capitalize()
+        if kind == "dispatch":
+            label = {
+                "execute": "Executor started",
+                "review": "Review started",
+                "check": "Check started",
+            }.get(action, "Turn started")
+        elif kind == "resumed" and action == "review":
+            label = "Previous read-only review interrupted"
+        elif kind == "handoff" and action:
+            label = "Sent to reviewer" if action == "execute" else "Returned to executor"
+        elif kind == "checked":
+            label = "Check passed"
+        if event.get("error") and event["error"] != kind:
+            label += f"  ·  {event['error']}"
+        if "exit_code" in event:
+            label += f"  ·  exit {event['exit_code']}"
+        if "duration_ms" in event:
+            label += f"  ·  {event['duration_ms']} ms"
+        say(
+            f"{stamp}  {event['level']:<7}  {event['round']:02d}   {event.get('provider', ''):<7}  {label}"
+        )
+        for session in event.get("sessions", []):
+            say(
+                f"                      {session['provider']:<7}  Ready  ·  {session['duration_ms']} ms"
+            )
+            if args.verbose:
+                identifiers(session)
+        if args.verbose:
+            identifiers(event)
+    timing = f"   ·   {measured / 1000:.2f}s measured" if measured else ""
+    say(f"{status}    ·    Rounds {job.round}   ·   Handoffs {job.handoffs}{timing}")
+
+
+def identifiers(event):
+    fields = ("rev", "attempt", "pid", "session", "request", "patch")
+    details = (f"{k}={str(event[k])[:16]}" for k in fields if event.get(k) is not None)
+    say("      " + "  ".join(details))
+
+
 def read_only(args, home, lock_dir):
     with contextlib.closing(Journal(home, readonly=True)) as db:
         state = db.current()
         if args.action == "chat":
             return transcript(state, db.messages(state))
-        if args.action == "log":
-            say(f"RELAY    /    {state.id}    ·    {state.task}")
-            for event in db.events(state):
-                stamp = time.strftime("%H:%M:%S", time.localtime(event["at"]))
-                say(f"{stamp}   {event['round']:02d}   {event['note'].strip()}")
-            return
-
         active = state.phase not in TERMINAL and busy(lock_dir)
+        if args.action == "log":
+            return timeline(args, db, state, active)
+
         if args.watch and active:
             after = -1
             while True:

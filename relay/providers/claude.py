@@ -51,7 +51,7 @@ class Claude(Session):
                 return
 
     async def _turn(self, prompt):
-        rid = str(uuid.uuid4())
+        rid = self._request = str(uuid.uuid4())
         await self.send(
             {
                 "type": "user",
