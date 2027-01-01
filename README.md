@@ -67,10 +67,10 @@ Ctrl-C stops the owning invocation. After an uncertain writer or check, inspect 
 
 ## Backend
 
-`cli.py` opens the checkout and starts one job. `workflow.py` owns turn order, recovery and approval. `conversation.py` parses replies and sends each live role only new messages. The reviewer gets a new diff when the patch changes. Older `HANDOFF` and `FAILED` footers remain readable.
+`cli.py` opens the checkout and starts one job. `workflow.py` coordinates the agents, the checkout and the journal. `conversation.py` parses replies and sends each live role only new messages. The reviewer gets a new diff when the patch changes. Older `HANDOFF` and `FAILED` footers remain readable.
 
-- `providers/` keeps two processes alive. A turn ends on a successful native result for the expected session and request. Only one agent has the turn at a time.
-- `model.py` defines job state. `storage.py` records a pending action before dispatch, then saves the reply and next phase in one SQLite transaction. Each role reads new events by job ID and revision.
+- Each session in `providers/` manages its own CLI process and identifies its replies. A turn ends on a successful native result for the expected session and request. Only one agent has the turn at a time.
+- `Job` in `model.py` validates each transition, including retries and approvals. The coordinator adopts the new snapshot only after `storage.py` saves it with its event in one SQLite transaction.
 - `workspace.py` owns the lock, Git snapshots and optional check. After both CLIs close, Relay verifies the reviewed patch again before saving approval.
 - `terminal.py` displays turns, history and status. `demo.py` runs the same workflow with scripted providers in a temporary checkout.
 

@@ -11,7 +11,7 @@ class Claude(Session):
     program = "claude"
 
     def flags(self):
-        self.session = str(uuid.uuid4())
+        self._session = str(uuid.uuid4())
         tools = "Read,Glob,Grep" + (",Edit,Write" if self.writing else "")
         return [
             "-p",
@@ -21,7 +21,7 @@ class Claude(Session):
             "--output-format",
             "stream-json",
             "--session-id",
-            self.session,
+            self._session,
             "--no-session-persistence",
             "--restricted",
             "--strict-mcp-config",
@@ -50,13 +50,13 @@ class Claude(Session):
                     raise Stop("Claude refused initialization.")
                 return
 
-    async def turn(self, prompt):
+    async def _turn(self, prompt):
         rid = str(uuid.uuid4())
         await self.send(
             {
                 "type": "user",
                 "uuid": rid,
-                "session_id": self.session,
+                "session_id": self._session,
                 "parent_tool_use_id": None,
                 "message": {"role": "user", "content": prompt},
             }
@@ -65,7 +65,7 @@ class Claude(Session):
             event = await self.read()
             if event.get("type") == "control_request":
                 raise Stop("Claude requested an interactive action. No permission granted.")
-            if event.get("type") != "result" or event.get("session_id") != self.session:
+            if event.get("type") != "result" or event.get("session_id") != self._session:
                 continue
             ids = event.get("user_message_uuids")
             if ids is None and event.get("user_message_uuid") is not None:

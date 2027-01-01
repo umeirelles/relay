@@ -6,7 +6,7 @@ import json
 import os
 import signal
 
-from relay.model import Stop
+from relay.model import Receipt, Stop
 
 
 def identity(value, what):
@@ -21,12 +21,21 @@ class Session:
         self.writing = role == "executor"
         self.launch = [*(simulator or ()), self.program]
         self.errors = folder / f"{self.program}.stderr"
-        self.process = None
-        self.session = None
+        self._process = None
+        self._session = None
+
+    def is_alive(self):
+        return self._process is not None and self._process.returncode is None
+
+    async def turn(self, prompt) -> tuple[str, Receipt]:
+        reply, request = await self._turn(prompt)
+        return reply, Receipt(
+            provider=self.program, session=self._session, request=request, pid=self._process.pid
+        )
 
     async def start(self):
         with self.errors.open("ab") as errors:
-            self.process = await asyncio.create_subprocess_exec(
+            self._process = await asyncio.create_subprocess_exec(
                 *self.launch,
                 *self.flags(),
                 pass_fds=(self.lease_fd,),
@@ -39,9 +48,9 @@ class Session:
         await self.initialize()
 
     async def read(self):
-        data = await self.process.stdout.readline()
+        data = await self._process.stdout.readline()
         if not data:
-            code = await self.process.wait()
+            code = await self._process.wait()
             raise Stop(f"{self.program} exited with code {code}. See {self.errors}")
         event = json.loads(data)
         if not isinstance(event, dict):
@@ -49,11 +58,11 @@ class Session:
         return event
 
     async def send(self, data):
-        self.process.stdin.write(json.dumps(data, ensure_ascii=False).encode() + b"\n")
-        await self.process.stdin.drain()
+        self._process.stdin.write(json.dumps(data, ensure_ascii=False).encode() + b"\n")
+        await self._process.stdin.drain()
 
     async def close(self):
-        p = self.process
+        p = self._process
         if p is None:
             return
         p.stdin.close()

@@ -55,7 +55,7 @@ class Codex(Session):
         if self.model:
             params["model"] = self.model
         result = await self.rpc("thread/start", params)
-        self.session = identity(result["thread"]["id"], "Codex thread ID")
+        self._session = identity(result["thread"]["id"], "Codex thread ID")
         sandbox = result.get("sandbox", {})
         if (
             sandbox.get("type") != ("workspaceWrite" if self.writing else "readOnly")
@@ -64,16 +64,16 @@ class Codex(Session):
         ):
             raise Stop("Codex did not confirm the requested sandbox and approval policy.")
         if not self.writing:
-            servers = await self.rpc("mcpServerStatus/list", {"threadId": self.session})
+            servers = await self.rpc("mcpServerStatus/list", {"threadId": self._session})
             if servers.get("data") != [] or servers.get("nextCursor"):
                 raise Stop("Codex reviewer has external MCP servers. Use an isolated CLI profile.")
 
-    async def turn(self, prompt):
+    async def _turn(self, prompt):
         early = deque()
         response = await self.rpc(
             "turn/start",
             {
-                "threadId": self.session,
+                "threadId": self._session,
                 "input": [{"type": "text", "text": prompt}],
             },
             early,
@@ -86,7 +86,7 @@ class Codex(Session):
             if "method" in frame and "id" in frame:
                 raise Stop("Codex requested an interactive action. No permission granted.")
             data = frame.get("params", {})
-            if data.get("threadId") != self.session:
+            if data.get("threadId") != self._session:
                 continue
             method = frame.get("method")
             if method == "item/completed" and data.get("turnId") == turn_id:

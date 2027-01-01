@@ -9,11 +9,10 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import uuid
 from pathlib import Path
 
 from . import __version__
-from .model import EMPTY, PEER, TERMINAL, Stop
+from .model import PEER, TERMINAL, Job, Models, Stop
 from .providers.doctor import doctor
 from .providers.pair import Pair
 from .storage import Journal
@@ -91,19 +90,13 @@ def prepare_job(args):
     check = shlex.split(args.check) if args.check is not None else None
     if check is not None and (not check or not shutil.which(check[0])):
         raise Stop("Check command not found. Give a program and its arguments.")
-    return dict(
-        id=uuid.uuid4().hex[:20],
+    return Job(
         task=task,
         executor=args.action,
         reviewer=PEER[args.action],
-        models=dict(codex=args.codex_model, claude=args.claude_model),
+        models=Models(codex=args.codex_model, claude=args.claude_model),
         base=starting_point(),
-        patch=EMPTY,
-        check=check,
-        round=0,
-        phase="execute",
-        reason="",
-        handoffs=0,
+        check=tuple(check) if check else None,
     )
 
 
@@ -121,25 +114,17 @@ def dispatch(args, simulator=None):
         new = args.action in PEER
         job = db.current(required=not new)
         if new:
-            if job and job["phase"] not in TERMINAL:
+            if job and job.phase not in TERMINAL:
                 raise Stop("Unfinished job. Inspect relay status, then resume or abandon.")
             job = prepare_job(args)
-        elif job["phase"] in TERMINAL:
+        elif job.phase in TERMINAL:
             raise Stop("This task has already ended.")
         elif args.action == "abandon":
-            db.change(
-                job,
-                "abandoned",
-                "Files retained",
-                finish=(job["pending"] or {}).get("id"),
-                phase="abandoned",
-                reason="Stopped by user. Files retained.",
-            )
-            return report(job)
+            return report(db.save(job.abandon(), "abandoned", "Files retained", attempt=job.pending))
 
         if simulator is None and not doctor(say, diagnostics=False):
             raise Stop("Check both CLI logins. No new turn dispatched.")
-        folder = home / job["id"]
+        folder = home / job.id
         if new:
             folder.mkdir(mode=0o700)
             job = db.create(job)
@@ -147,11 +132,11 @@ def dispatch(args, simulator=None):
         coordinator = Coordinator(db, job, LocalWorkspace(folder, fd), stream)
         if not new:
             coordinator.resume(answer=args.answer, retry=args.retry, keep_edits=args.keep_edits)
-        say("Task   " + job["task"])
+        say("Task   " + job.task)
         if simulator is None:
             say(f"Run    {folder}")
         try:
-            pair = Pair(job, folder, args.timeout, fd, simulator)
+            pair = Pair(coordinator.job, folder, args.timeout, fd, simulator)
             coordinator.run(pair, rounds=args.rounds, timeout=args.timeout)
         except (Exception, KeyboardInterrupt):
             report(db.current())

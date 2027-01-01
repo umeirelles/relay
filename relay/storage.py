@@ -3,9 +3,9 @@
 import json
 import sqlite3
 import time
-import uuid
+from dataclasses import asdict, replace
 
-from relay.model import TERMINAL, Message, Stop
+from relay.model import Attempt, Evidence, Job, Message, Models, Stop
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -31,6 +31,27 @@ def prepare(db, readonly):
         db.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA}\nPRAGMA user_version=1;\nCOMMIT;")
     elif version != 1:
         raise Stop("Unsupported journal version. Open it with the matching Relay version.")
+
+
+def serialize(job: Job):
+    data = asdict(job)
+    for key in ("blocked_role", "question", "evidence"):
+        if data[key] is None:
+            del data[key]
+    return json.dumps(data)
+
+
+def deserialize(raw):
+    data = json.loads(raw)
+    data["base"] = tuple(data["base"])
+    if data["check"]:
+        data["check"] = tuple(data["check"])
+    data["models"] = Models(**data["models"])
+    if data["pending"]:
+        data["pending"] = Attempt(**data["pending"])
+    if data.get("evidence"):
+        data["evidence"] = Evidence(**data["evidence"])
+    return Job(**data)
 
 
 class Journal:
@@ -61,12 +82,12 @@ class Journal:
         row = self.db.execute("SELECT state FROM jobs ORDER BY rowid DESC LIMIT 1").fetchone()
         if row is None and required:
             raise Stop("No saved task in this checkout.")
-        return json.loads(row[0]) if row else None
+        return deserialize(row[0]) if row else None
 
     def events(self, state, *, after=-1):
         rows = self.db.execute(
             "SELECT rev, at, round, kind, note FROM events WHERE job=? AND rev>? AND rev<=? ORDER BY rev",
-            (state["id"], after, state["rev"]),
+            (state.id, after, state.rev),
         )
         return [dict(row) for row in rows]
 
@@ -75,103 +96,58 @@ class Journal:
         rows = self.db.execute(
             """SELECT rev, sender, signal, message FROM events
                WHERE job=? AND rev>? AND rev<=? AND message IS NOT NULL ORDER BY rev""",
-            (state["id"], after, state["rev"]),
+            (state.id, after, state.rev),
         )
         return [Message(**row) for row in rows]
 
-    def create(self, initial):
-        now = time.time()
-        state = dict(initial, rev=0, created=now, updated=now, pending=None, paused=False)
+    def create(self, job: Job):
         with self.db:
             self.db.execute(
                 "INSERT INTO jobs VALUES(?,?,?,?)",
-                (state["id"], 0, state["phase"], json.dumps(state)),
+                (job.id, job.rev, job.phase, serialize(job)),
             )
-            self._event(state, "created", "Task recorded", None)
-        return state
+            self._event(job, "created", "Task recorded")
+        return job
 
-    def _event(self, state, kind, note, token, receipt=None, result=None):
-        r = receipt or {}
-        body = result or {}
-        if kind == "answered":
-            r = {"provider": "user"}
-            body = {"signal": "ANSWER", "message": note}
-        event = dict(
-            job=state["id"],
-            rev=state["rev"],
-            at=state["updated"],
-            round=state["round"],
-            kind=kind,
-            patch=state["patch"],
-            attempt=token,
-            note=note if len(note) <= 240 else note[:239] + "…",
-            sender=r.get("provider"),
-            session=r.get("session"),
-            request=r.get("request"),
-            pid=r.get("pid"),
-            signal=body.get("signal"),
-            message=body.get("message"),
-        )
+    def save(self, job: Job, kind, note, *, attempt=None, receipt=None, result=None) -> Job:
+        """Commit the checkpoint and event together, only against the original revision."""
+        saved = replace(job, rev=job.rev + 1, updated=time.time())
+        with self.db:
+            row = self.db.execute(
+                "UPDATE jobs SET rev=?,phase=?,state=? WHERE id=? AND rev=?",
+                (saved.rev, saved.phase, serialize(saved), job.id, job.rev),
+            )
+            if row.rowcount != 1:
+                raise Stop("Stale job revision. Reload the current task.")
+            self._event(saved, kind, note, attempt, receipt, result)
+        return saved
+
+    def _event(self, job, kind, note, attempt=None, receipt=None, result=None):
+        receipt = receipt or {}
+        result = result or {}
         try:
             self.db.execute(
                 """INSERT INTO events(job,rev,kind,at,round,note,attempt,patch,
                    sender,signal,message,session,request,pid)
-                   VALUES(:job,:rev,:kind,:at,:round,:note,:attempt,:patch,
-                   :sender,:signal,:message,:session,:request,:pid)""",
-                event,
-            )
-        except sqlite3.IntegrityError as exc:
-            if receipt and exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
-                raise Stop("Duplicate provider result. The pending turn was not advanced.") from exc
-            raise
-
-    def begin(self, state, action, note, **changes):
-        if action != state["phase"] or state["pending"] or action not in {"execute", "check", "review"}:
-            raise Stop("There is no free turn for this action.")
-        attempt = dict(id=uuid.uuid4().hex, action=action, started=time.time())
-        self.change(state, "dispatch", note, dispatch=attempt, **changes)
-        return attempt["id"]
-
-    def change(
-        self, state, kind, note, *, dispatch=None, finish=None, result=None, receipt=None, **changes
-    ):
-        """Compare against the durable revision. No post-commit notification can reapply a result."""
-        if state["phase"] in TERMINAL:
-            raise Stop("This task has already ended.")
-        current = state["pending"]
-        if (finish and dispatch) or "pending" in changes:
-            raise Stop("Invalid transition.")
-        if finish is not None and (not current or current["id"] != finish):
-            raise Stop("Stale or duplicate result. Nothing changed.")
-        if current and not finish and kind != "paused":
-            raise Stop("Still waiting for the preceding attempt.")
-        next_state = dict(state, **changes)
-        # Keep the 0.5 checkpoint format, deriving its pause flag in one place.
-        next_state.update(
-            rev=state["rev"] + 1,
-            updated=time.time(),
-            paused=kind in ("paused", "blocked", "failed"),
-        )
-        if next_state["phase"] != "blocked":
-            next_state.pop("blocked_role", None)
-        if dispatch:
-            next_state["pending"] = dispatch
-        if finish:
-            next_state["pending"] = None
-        token = (dispatch or current or {}).get("id")
-        with self.db:
-            row = self.db.execute(
-                "UPDATE jobs SET rev=?,phase=?,state=? WHERE id=? AND rev=?",
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    next_state["rev"],
-                    next_state["phase"],
-                    json.dumps(next_state),
-                    state["id"],
-                    state["rev"],
+                    job.id,
+                    job.rev,
+                    kind,
+                    job.updated,
+                    job.round,
+                    note if len(note) <= 240 else note[:239] + "…",
+                    attempt.id if attempt else None,
+                    job.patch,
+                    receipt.get("provider"),
+                    result.get("signal"),
+                    result.get("message"),
+                    receipt.get("session"),
+                    receipt.get("request"),
+                    receipt.get("pid"),
                 ),
             )
-            if row.rowcount != 1:
-                raise Stop("Stale job revision. Reload the current task.")
-            self._event(next_state, kind, note, token, receipt, result)
-        state.clear()
-        state.update(next_state)
+        except sqlite3.IntegrityError as exc:
+            if receipt.get("request") and exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise Stop("Duplicate provider result. The pending turn was not advanced.") from exc
+            raise

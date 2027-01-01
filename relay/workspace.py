@@ -52,7 +52,7 @@ def checkout():
     oid, branch = headers.get(b"branch.oid"), headers.get(b"branch.head")
     if not oid or oid == b"(initial)" or not branch:
         raise Stop("Start from a Git checkout with an existing commit.")
-    return [oid.decode(), os.fsdecode(branch)], changed, new_files
+    return (oid.decode(), os.fsdecode(branch)), changed, new_files
 
 
 def starting_point():

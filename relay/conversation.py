@@ -69,31 +69,32 @@ class Conversation:
         self.seen = {}
         self._review_patch = None
 
-    def prompt(self, role: str, job: Job, patch: str) -> str:
+    def prompt(self, job: Job, patch: str) -> str:
+        role = job.role
         fresh = role not in self.seen
         reviewer = role == "reviewer"
         parts = []
         if fresh:
-            partner = job["executor" if reviewer else "reviewer"]
+            partner = job.executor if reviewer else job.reviewer
             parts.extend([f"{ROLES[role]} Your partner is {partner}.", BOUNDARIES])
-            if job["check"]:
+            if job.check:
                 parts.append("The user's check must pass before approval.")
-            parts.append("Task\n" + job["task"])
+            parts.append("Task\n" + job.task)
 
         for msg in self.messages(job, after=self.seen.get(role, -1)):
-            if fresh or msg["sender"] != job[role]:
+            if fresh or msg["sender"] != job.agent:
                 parts.append(f"From {msg['sender']}\n{msg['message']}")
 
-        changed = reviewer and self._review_patch != job["patch"]
+        changed = reviewer and self._review_patch != job.patch
         if patch and (fresh or changed):
             parts.append("Current Git diff\n" + patch)
         elif changed:
             parts.append("The working tree has no patch to approve.")
         if reviewer:
-            self._review_patch = job["patch"]
+            self._review_patch = job.patch
 
-        ev = job.get("evidence")
-        if ev and ev["patch"] == job["patch"] and (changed or ev["exit_code"]):
-            parts.append(f"User check exited {ev['exit_code']}\n" + ev["output_tail"])
-        self.seen[role] = job["rev"]
+        ev = job.evidence
+        if ev and job.check_result is not None and (changed or ev.exit_code):
+            parts.append(f"User check exited {ev.exit_code}\n" + ev.output_tail)
+        self.seen[role] = job.rev
         return "\n\n".join(parts)

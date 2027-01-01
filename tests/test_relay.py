@@ -8,8 +8,13 @@ import subprocess
 import sys
 import unittest
 from contextlib import closing
+from dataclasses import FrozenInstanceError, replace
+from pathlib import Path
 
 from support import CLI, TASK, Sandbox
+
+from relay.model import Job, Stop
+from relay.providers.pair import Pair
 
 
 class Architecture(unittest.TestCase):
@@ -30,6 +35,41 @@ for name in sys.modules:
             cwd=CLI,
             check=True,
         )
+
+
+class JobTransitions(unittest.TestCase):
+    def setUp(self):
+        self.job = Job(task=TASK, executor="codex", reviewer="claude", base=("commit", "main"))
+
+    def test_interrupted_attempt_cannot_advance_or_be_replayed(self):
+        writer = self.job.begin()
+        paused = writer.pause("interrupted")
+        self.assertEqual(self.job.round, 0)
+        self.assertIsNone(self.job.pending)
+        with self.assertRaises(FrozenInstanceError):
+            paused.phase = "done"
+        with self.assertRaises(Stop):
+            paused.handoff(writer.pending.id, "patch")
+        again = paused.resume(paused.patch, retry=True).begin()
+        with self.assertRaisesRegex(Stop, "Stale"):
+            again.handoff(writer.pending.id, "patch")
+
+    def test_only_a_reviewer_can_approve_the_same_patch(self):
+        with self.assertRaisesRegex(Stop, "different providers"):
+            replace(self.job, reviewer=self.job.executor)
+        writer = self.job.begin()
+        with self.assertRaisesRegex(Stop, "reviewer"):
+            writer.approve(writer.pending.id, "OK", "patch")
+        reviewer = writer.handoff(writer.pending.id, "patch").begin()
+        with self.assertRaisesRegex(Stop, "outside"):
+            reviewer.approve(reviewer.pending.id, "OK", "changed")
+        self.assertEqual(reviewer.approve(reviewer.pending.id, "OK", "patch").phase, "done")
+
+    def test_pair_stops_when_a_session_is_unavailable(self):
+        pair = Pair(self.job, Path(CLI), timeout=1, lease_fd=0)
+        self.assertFalse(pair.members["codex"].is_alive())
+        with self.assertRaisesRegex(Stop, "codex died"):
+            pair.send("claude", "review")
 
 
 class Checkout(Sandbox):

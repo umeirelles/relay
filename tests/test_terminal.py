@@ -11,6 +11,7 @@ from pathlib import Path
 
 from support import CLI
 
+from relay.model import Job
 from relay.terminal import badge, clean, next_step, stream
 
 
@@ -25,11 +26,11 @@ class Display(unittest.TestCase):
         self.assertEqual(clean("first\nsecond"), "first second")
 
     def test_correct_recovery_hints(self):
-        s = dict(phase="review", pending={"action": "review"})
-        self.assertEqual(badge(s, False), "INTERRUPTED")
-        self.assertEqual(next_step(s), "relay resume")
-        s.update(phase="execute", pending={"action": "execute"})
-        self.assertIn("--retry", next_step(s))
+        writer = Job(task="Fix", base=("commit", "main"), executor="codex", reviewer="claude").begin()
+        reviewer = writer.handoff(writer.pending.id, "patch").begin()
+        self.assertEqual(badge(reviewer, False), "INTERRUPTED")
+        self.assertEqual(next_step(reviewer), "relay resume")
+        self.assertIn("--retry", next_step(writer))
 
     def test_offline_demo_ignores_provider_executables(self):
         with tempfile.TemporaryDirectory() as folder:

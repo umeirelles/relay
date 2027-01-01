@@ -1,7 +1,10 @@
-"""Shared job vocabulary. No dependencies on adapters, persistence or UI."""
+"""One immutable job snapshot. Each transition produces the next candidate for storage."""
 
+import time
+import uuid
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, TypedDict
 
 TERMINAL = frozenset(("done", "abandoned"))
 PEER = {"codex": "claude", "claude": "codex"}
@@ -11,12 +14,6 @@ Phase = Literal["execute", "check", "review", "blocked", "done", "abandoned"]
 
 class Stop(Exception):
     """A controlled stop leaves the working files and durable job available."""
-
-
-class Attempt(TypedDict):
-    id: str
-    action: str
-    started: float
 
 
 class Receipt(TypedDict):
@@ -33,35 +30,186 @@ class Message(TypedDict):
     signal: str
 
 
-class Evidence(TypedDict):
+@dataclass(frozen=True, slots=True)
+class Models:
+    codex: str | None = None
+    claude: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Attempt:
+    action: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    started: float = field(default_factory=time.time)
+
+
+@dataclass(frozen=True, slots=True)
+class Evidence:
     patch: str
     exit_code: int
     output_tail: str
 
 
-class Job(TypedDict):
-    id: str
-    rev: int
-    created: float
-    updated: float
-    phase: Phase
-    paused: bool
-    pending: Attempt | None
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Job:
     task: str
-    round: int
-    base: list[str]
+    base: tuple[str, str]
     executor: str
     reviewer: str
-    models: dict[str, str | None]
-    patch: str
-    check: list[str] | None
-    reason: str
-    handoffs: int
-    evidence: NotRequired[Evidence | None]
-    question: NotRequired[str]
-    blocked_role: NotRequired[str]
+    models: Models = Models()
+    check: tuple[str, ...] | None = None
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:20])
+    created: float = field(default_factory=time.time)
+    updated: float = field(default_factory=time.time)
+    rev: int = 0
+    round: int = 0
+    handoffs: int = 0
+    phase: Phase = "execute"
+    patch: str = EMPTY
+    pending: Attempt | None = None
+    evidence: Evidence | None = None
+    paused: bool = False
+    reason: str = ""
+    question: str | None = None
+    blocked_role: str | None = None
 
+    def __post_init__(self):
+        if self.executor not in PEER or self.reviewer != PEER[self.executor]:
+            raise Stop("The executor and reviewer must be different providers.")
 
-def check_passed(job: Job) -> bool:
-    evidence = job.get("evidence")
-    return bool(evidence and evidence["patch"] == job["patch"] and evidence["exit_code"] == 0)
+    @property
+    def role(self):
+        if self.phase not in ("execute", "review"):
+            raise Stop("No agent turn is available.")
+        return "executor" if self.phase == "execute" else "reviewer"
+
+    @property
+    def agent(self):
+        return self.executor if self.role == "executor" else self.reviewer
+
+    @property
+    def outstanding(self):
+        return self.pending.action if self.pending else None
+
+    @property
+    def check_result(self) -> int | None:
+        if self.evidence and self.evidence.patch == self.patch:
+            return self.evidence.exit_code
+        return None
+
+    def verify_patch(self, patch):
+        if patch != self.patch:
+            raise Stop(
+                "Files changed outside the executor turn. Inspect the checkout before continuing."
+            )
+
+    def begin(self):
+        if self.pending or self.paused or self.phase not in ("execute", "check", "review"):
+            raise Stop("There is no free turn for this action.")
+        if self.phase == "review" and self.check and self.patch != EMPTY and self.check_result is None:
+            raise Stop("Required check evidence is missing or stale.")
+        return replace(self, pending=Attempt(self.phase), round=self.round + (self.phase == "execute"))
+
+    def _finish(self, token, **changes):
+        if (
+            not self.pending
+            or self.pending.id != token
+            or self.pending.action != self.phase
+            or self.paused
+        ):
+            raise Stop("Stale or duplicate result. Nothing changed.")
+        if self.phase != "execute" and "patch" in changes:
+            self.verify_patch(changes["patch"])
+        return replace(self, pending=None, **changes)
+
+    def handoff(self, token, patch, *, checked_patch=None):
+        if self.role == "reviewer":
+            return self._finish(token, phase="execute", patch=patch, handoffs=self.handoffs + 1)
+        reuse = patch == self.patch == checked_patch and self.check_result == 0
+        phase = "check" if self.check and patch != EMPTY and not reuse else "review"
+        return self._finish(
+            token,
+            phase=phase,
+            patch=patch,
+            handoffs=self.handoffs + 1,
+            evidence=self.evidence if reuse else None,
+        )
+
+    def checked(self, token, code, tail):
+        if self.phase != "check":
+            raise Stop("No check is pending.")
+        return self._finish(token, phase="review", evidence=Evidence(self.patch, code, tail))
+
+    def block(self, token, question, patch):
+        return self._finish(
+            token, phase="blocked", paused=True, question=question, blocked_role=self.role, patch=patch
+        )
+
+    def fail(self, token, reason, patch):
+        return self._finish(token, paused=True, reason=reason, patch=patch)
+
+    def approve(self, token, message, patch):
+        if self.phase != "review":
+            raise Stop("Only the reviewer may approve.")
+        if self.patch == EMPTY:
+            raise Stop("No patch to approve. No approval recorded.")
+        if self.check and self.check_result != 0:
+            raise Stop("The required check has not passed.")
+        return self._finish(token, phase="done", reason=message, patch=patch)
+
+    def pause(self, reason):
+        """Keep an uncertain attempt pending until the user chooses how to continue."""
+        if self.phase in TERMINAL or self.paused:
+            raise Stop("This task is already stopped.")
+        return replace(self, paused=True, reason=reason)
+
+    def resume(self, patch, *, answer=None, retry=False, keep_edits=False):
+        if self.phase in TERMINAL:
+            raise Stop("This task has already ended.")
+        phase = self.phase
+        if phase == "blocked":
+            if not (answer or "").strip():
+                raise Stop(f'{self.question}  Use relay resume --answer "your decision".')
+            if self.blocked_role not in ("reviewer", "executor"):
+                raise Stop("Missing question owner. No turn dispatched.")
+            phase = "review" if self.blocked_role == "reviewer" else "execute"
+        elif answer is not None:
+            raise Stop("This task has no pending question.")
+        if self.outstanding in ("execute", "check"):
+            if not retry:
+                raise Stop(
+                    "An unfinished action may have had side effects. Inspect it before relay resume --retry."
+                )
+        elif retry or keep_edits:
+            raise Stop("There is no interrupted writer or check to retry.")
+        if keep_edits and self.outstanding != "execute":
+            raise Stop("Only an interrupted writer can use --keep-edits.")
+        if not keep_edits:
+            if retry and patch != self.patch:
+                raise Stop(
+                    "Edits found after interruption. Only a writer can resume with --retry --keep-edits."
+                )
+            self.verify_patch(patch)
+        return replace(
+            self,
+            phase=phase,
+            patch=patch,
+            pending=None,
+            paused=False,
+            question="",
+            blocked_role=None,
+            reason="",
+        )
+
+    def abandon(self):
+        if self.phase in TERMINAL:
+            raise Stop("This task has already ended.")
+        return replace(
+            self,
+            phase="abandoned",
+            pending=None,
+            paused=False,
+            question="",
+            blocked_role=None,
+            reason="Stopped by user. Files retained.",
+        )

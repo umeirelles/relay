@@ -2,7 +2,7 @@
 
 import asyncio
 
-from relay.model import Receipt, Stop
+from relay.model import Job, Receipt, Stop
 
 from .claude import Claude
 from .codex import Codex
@@ -13,13 +13,12 @@ ADAPTERS = {"codex": Codex, "claude": Claude}
 class Pair:
     """Keep one event loop across synchronous Git/check steps and serialize model turns."""
 
-    def __init__(self, state, folder, timeout, lease_fd, simulator=None):
+    def __init__(self, job: Job, folder, timeout, lease_fd, simulator=None):
         self.timeout = timeout
         self.members = {}
-        for role in ("executor", "reviewer"):
-            name = state[role]
+        for role, name in (("executor", job.executor), ("reviewer", job.reviewer)):
             self.members[name] = ADAPTERS[name](
-                role, state["models"][name], folder, lease_fd, simulator
+                role, getattr(job.models, name), folder, lease_fd, simulator
             )
 
     async def setup(self):
@@ -54,10 +53,6 @@ class Pair:
 
     def send(self, name, prompt) -> tuple[str, Receipt]:
         for member in self.members.values():
-            if member.process.returncode is not None:
+            if not member.is_alive():
                 raise Stop(f"{member.program} died. Its conversation cannot be assumed to continue.")
-        session = self.members[name]
-        reply, request = self.wait(session.turn(prompt), self.timeout)
-        return reply, Receipt(
-            provider=name, session=session.session, request=request, pid=session.process.pid
-        )
+        return self.wait(self.members[name].turn(prompt), self.timeout)
