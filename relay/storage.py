@@ -124,7 +124,10 @@ class Journal:
                WHERE job=? AND rev>? AND rev<=? AND message IS NOT NULL ORDER BY rev""",
             (state.id, after, state.rev),
         )
-        return [Message(**row) for row in rows]
+        return [
+            Message(rev=r["rev"], sender=r["sender"], message=r["message"], signal=r["signal"])
+            for r in rows
+        ]
 
     def create(self, job: Job):
         with self.db:

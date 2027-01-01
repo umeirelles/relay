@@ -3,11 +3,24 @@
 import logging
 import subprocess
 import time
+from typing import Protocol, Self
 
 from .conversation import Conversation, Signal, parse_reply
-from .model import TERMINAL, Job, Stop, elapsed_ms
+from .model import TERMINAL, Job, Receipt, Stop, elapsed_ms
 
 log = logging.getLogger(__name__)
+
+
+class AgentPair(Protocol):
+    """The coordinator uses the same interface for managed and linked terminals."""
+
+    sessions: list[dict]
+    native_prompt: bool
+
+    def __enter__(self) -> Self: ...
+    def __exit__(self, kind, exc, tb) -> None: ...
+    def send(self, name: str, prompt: str) -> tuple[str, Receipt]: ...
+    def failure_details(self, action: str | None) -> dict: ...
 
 
 def failure_message(exc):
@@ -33,8 +46,8 @@ class Coordinator:
         self.db, self.job = db, job
         self.workspace, self.emit = workspace, emit
         self.conversation = Conversation(db.messages)
-        self.duration_ms = None
-        self.started = None
+        self.duration_ms: float | None = None
+        self.started: float | None = None
 
     def timed(self, operation, *args):
         start = time.monotonic()
@@ -107,11 +120,12 @@ class Coordinator:
             error="check_failed" if code else None,
         )
 
-    def turn(self, pair, patch):
+    def turn(self, pair: AgentPair, patch):
         job = self.job.begin()
         role = job.role
         name = job.agent
-        prompt = self.conversation.prompt(self.job, patch)
+        # The initiator already has the user's original message in its own terminal.
+        prompt = self.conversation.prompt(self.job, patch, include_task=not pair.native_prompt)
         # Persist the attempt before sending so recovery can detect a crash during an edit.
         job = self.save(job, "dispatch", f"\n{name}   ·   {role}   ·   round {job.round}")
         token = job.pending.id
@@ -137,7 +151,7 @@ class Coordinator:
         self.save(job.handoff(token, key), "handoff", message, **event)
         return current, None
 
-    def run(self, pair, *, rounds, timeout):
+    def run(self, pair: AgentPair, *, rounds, timeout):
         limit = self.job.round + rounds
         self.started = time.monotonic()
         try:

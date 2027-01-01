@@ -72,7 +72,7 @@ class Codex(Session):
 
     async def _turn(self, prompt):
         # Completion events can arrive before turn/start returns the ID needed to match them.
-        early = deque()
+        early: deque[dict] = deque()
         response = await self.rpc(
             "turn/start",
             {

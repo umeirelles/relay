@@ -93,6 +93,39 @@ class Job:
         if self.executor not in PEER or self.reviewer != PEER[self.executor]:
             raise Stop("The executor and reviewer must be different providers.")
 
+    @classmethod
+    def start(
+        cls,
+        *,
+        task: str,
+        base: tuple[str, str],
+        executor: str,
+        initiator: str | None = None,
+        patch: str = EMPTY,
+        check: tuple[str, ...] | None = None,
+        models: Models = Models(),
+    ):
+        """The first speaker determines the first turn, never who may edit or approve."""
+        if executor not in PEER or (initiator is not None and initiator not in PEER):
+            raise Stop("Unknown provider for this task.")
+        if not task.strip():
+            raise Stop("Provide one non-empty task.")
+        job = cls(
+            task=task,
+            base=base,
+            executor=executor,
+            reviewer=PEER[executor],
+            patch=patch,
+            check=check,
+            models=models,
+        )
+        if initiator == job.reviewer:
+            return replace(job, phase=job._before_review(patch))
+        return job
+
+    def _before_review(self, patch: str) -> Phase:
+        return "check" if self.check and patch != EMPTY else "review"
+
     @property
     def role(self):
         if self.phase not in ("execute", "review"):
@@ -144,7 +177,7 @@ class Job:
         if self.role == "reviewer":
             return self._finish(token, phase="execute", patch=patch, handoffs=self.handoffs + 1)
         reuse = patch == self.patch and self.check_result == 0
-        phase = "check" if self.check and patch != EMPTY and not reuse else "review"
+        phase = "review" if reuse else self._before_review(patch)
         return self._finish(
             token,
             phase=phase,
@@ -208,8 +241,8 @@ class Job:
             raise Stop("Edits found after interruption. They have been left untouched.")
 
         # The environment can change between runs even when Git sees the same patch.
-        if phase == "review" and self.check and patch != EMPTY:
-            phase = "check"
+        if phase == "review":
+            phase = self._before_review(patch)
         # Keep a failure for the returning writer, never a pass from a previous run.
         keep_failure = phase == "execute" and patch == self.patch and self.check_result not in (None, 0)
         return replace(

@@ -7,6 +7,7 @@ from relay.model import Job, Receipt, Stop, elapsed_ms
 
 from .claude import Claude
 from .codex import Codex
+from .session import Session
 
 ADAPTERS = {"codex": Codex, "claude": Claude}
 
@@ -14,11 +15,13 @@ ADAPTERS = {"codex": Codex, "claude": Claude}
 class Pair:
     """Keep one event loop across synchronous Git/check steps and serialize model turns."""
 
+    native_prompt = False
+
     def __init__(self, job: Job, folder, timeout, lease_fd, simulator=None):
         self.timeout = timeout
-        self.members = {}
-        self.sessions = []
-        self._active = None
+        self.members: dict[str, Session] = {}
+        self.sessions: list[dict] = []
+        self._active: Session | None = None
         for role, name in (("executor", job.executor), ("reviewer", job.reviewer)):
             self.members[name] = ADAPTERS[name](
                 role, getattr(job.models, name), folder, lease_fd, simulator

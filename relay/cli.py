@@ -18,7 +18,7 @@ from .providers.doctor import doctor
 from .providers.pair import Pair
 from .storage import Journal
 from .terminal import checkout_state, next_step, read_only, report, say, stream
-from .workflow import Coordinator, failure_message
+from .workflow import AgentPair, Coordinator, failure_message
 from .workspace import LocalWorkspace, git, locked, starting_point
 
 
@@ -38,6 +38,20 @@ def parse():
     parser.add_argument("--plain", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"Relay {__version__} preview")
     groups = parser.add_subparsers(dest="action", required=True)
+    hooks = groups.add_parser("hooks", help="configure session discovery in this checkout")
+    hooks.add_argument("operation", choices=["install", "remove"])
+    groups.add_parser("sessions", help="list registered terminals in this checkout")
+    link = groups.add_parser("link", help="link two running sessions for one task")
+    link.add_argument("ids", nargs="*", help="two session IDs or omit for a picker")
+    link.add_argument(
+        "--reviewer", choices=PEER, default="codex", help="read-only reviewer (default codex)"
+    )
+    link.add_argument(
+        "--message", help="let the reviewer plan a new task or review current edits first"
+    )
+    link.add_argument("--check", help="trusted check required before approval")
+    link.add_argument("--rounds", type=positive, default=5)
+    link.add_argument("--timeout", type=positive, default=1200, help="seconds per turn or check")
     groups.add_parser("doctor", help="check CLI versions and login status")
     groups.add_parser("abandon", help="close the paused job without deleting changes")
     status = groups.add_parser("status", help="inspect the latest job")
@@ -90,20 +104,21 @@ def parse():
     return parser.parse_args()
 
 
-def prepare_job(args):
-    task = (sys.stdin.read() if args.task == "-" else args.task).strip()
-    if not task:
-        raise Stop("Provide one non-empty task.")
+def check_command(args):
     check = shlex.split(args.check) if args.check is not None else None
     if check is not None and (not check or not shutil.which(check[0])):
         raise Stop("Check command not found. Give a program and its arguments.")
-    return Job(
+    return tuple(check) if check else None
+
+
+def prepare_job(args):
+    task = (sys.stdin.read() if args.task == "-" else args.task).strip()
+    return Job.start(
         task=task,
         executor=args.action,
-        reviewer=PEER[args.action],
         models=Models(codex=args.codex_model, claude=args.claude_model),
         base=starting_point(),
-        check=tuple(check) if check else None,
+        check=check_command(args),
     )
 
 
@@ -117,19 +132,52 @@ def dispatch(args, simulator=None):
 
     lock_dir.mkdir(mode=0o700, exist_ok=True)
     home.mkdir(mode=0o700, exist_ok=True)
-    with locked(lock_dir) as fd, contextlib.closing(Journal(home)) as db:
-        new = args.action in PEER
+    if args.action in ("hooks", "sessions", "link"):
+        from .hook_config import configure
+        from .link import prepare_link, show_sessions
+        from .providers.registry import SessionRegistry
+
+        if args.action == "hooks":
+            with locked(lock_dir):
+                return configure(home, args.operation)
+        if not (home / "hooks.json").is_file():
+            raise Stop(
+                "Run relay hooks install here. Start new sessions or reopen saved chats with claude --resume and codex resume."
+            )
+        if args.action == "sessions":
+            with SessionRegistry(home) as registry:
+                return show_sessions(registry.sessions())
+
+    with (
+        locked(lock_dir) as fd,
+        contextlib.closing(Journal(home)) as db,
+        contextlib.ExitStack() as stack,
+    ):
+        pair: AgentPair | None = None
+        new = args.action in PEER or args.action == "link"
         job = db.current(required=not new)
         if new:
             if job and job.phase not in TERMINAL:
                 raise Stop("Unfinished job. Inspect relay status, then resume or abandon.")
-            job = prepare_job(args)
+            if args.action == "link":
+                registry = stack.enter_context(SessionRegistry(home))
+                job, pair = prepare_link(
+                    registry,
+                    home,
+                    labels=args.ids,
+                    reviewer=args.reviewer,
+                    check=check_command(args),
+                    timeout=args.timeout,
+                    message=args.message,
+                )
+            else:
+                job = prepare_job(args)
         elif job.phase in TERMINAL:
             raise Stop("This task has already ended.")
         elif args.action == "abandon":
             return report(db.save(job.abandon(), "abandoned", "Files retained", attempt=job.pending))
 
-        if simulator is None and not doctor(say, diagnostics=False):
+        if pair is None and simulator is None and not doctor(say, diagnostics=False):
             raise Stop("Check both CLI logins. No new turn dispatched.")
         folder = home / job.id
         if new:
@@ -143,7 +191,8 @@ def dispatch(args, simulator=None):
             say("Task   " + job.task)
             if simulator is None:
                 say(f"Run    {folder}")
-            pair = Pair(coordinator.job, folder, args.timeout, fd, simulator)
+            if pair is None:
+                pair = Pair(coordinator.job, folder, args.timeout, fd, simulator)
             coordinator.run(pair, rounds=args.rounds, timeout=args.timeout)
         except (Exception, KeyboardInterrupt) as exc:
             # Avoid a second database read when saving the pause may itself have failed.
@@ -160,10 +209,14 @@ def dispatch(args, simulator=None):
 
 
 def main():
+    if len(sys.argv) in (5, 6) and sys.argv[1] == "_hook":
+        from .providers.hooks import hook
+
+        return hook(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:])
     if len(sys.argv) > 1 and sys.argv[1] == "_simulate":
         from .demo import simulate
 
-        simulate(*sys.argv[2:4], sys.argv[4:])
+        simulate(sys.argv[2], sys.argv[3], sys.argv[4:])
         return 0
     args = parse()
     if args.debug:

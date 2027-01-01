@@ -69,7 +69,7 @@ class Conversation:
         self.seen = {}
         self._review_patch = None
 
-    def prompt(self, job: Job, patch: str) -> str:
+    def prompt(self, job: Job, patch: str, *, include_task=True) -> str:
         role = job.role
         fresh = role not in self.seen
         reviewer = role == "reviewer"
@@ -77,9 +77,22 @@ class Conversation:
         if fresh:
             partner = job.executor if reviewer else job.reviewer
             parts.extend([f"{ROLES[role]} Your partner is {partner}.", BOUNDARIES])
+            if reviewer and job.handoffs == 0:
+                if patch:
+                    parts.append(
+                        f"Review the existing diff against the task. If work remains, send {partner} "
+                        "a plan for the remaining changes and how to verify them."
+                    )
+                else:
+                    parts.append(
+                        f"Start by sending {partner} a concise implementation plan and how to verify it. "
+                        "Ask your partner for any missing code context. Then review the changes "
+                        "and request fixes or approve."
+                    )
             if job.check:
                 parts.append("The user's check must pass before approval.")
-            parts.append("Task\n" + job.task)
+            if include_task:
+                parts.append("Task\n" + job.task)
 
         for msg in self.messages(job, after=self.seen.get(role, -1)):
             if fresh or msg["sender"] != job.agent:

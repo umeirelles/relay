@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import signal
+from abc import ABC, abstractmethod
+from typing import ClassVar
 
 from relay.model import Receipt, Stop, reference
 
@@ -18,15 +20,28 @@ def identity(value, what):
     return value
 
 
-class Session:
+class Session(ABC):
+    """Own the subprocess lifecycle. Each provider defines its native protocol."""
+
+    program: ClassVar[str]
+
     def __init__(self, role, model, folder, lease_fd, simulator):
         self.model, self.lease_fd = model, lease_fd
         self.writing = role == "executor"
         self.launch = [*(simulator or ()), self.program]
         self.errors = folder / f"{self.program}.stderr"
-        self._process = None
-        self._session = None
-        self._request = None
+        self._process: asyncio.subprocess.Process | None = None
+        self._session: str | None = None
+        self._request: str | None = None
+
+    @abstractmethod
+    def flags(self) -> list[str]: ...
+
+    @abstractmethod
+    async def initialize(self) -> None: ...
+
+    @abstractmethod
+    async def _turn(self, prompt: str) -> tuple[str, str]: ...
 
     def diagnostics(self):
         """A failed turn has no accepted receipt. Keep its identifiers separate."""
@@ -41,6 +56,8 @@ class Session:
         return self._process is not None and self._process.returncode is None
 
     async def turn(self, prompt) -> tuple[str, Receipt]:
+        if self._process is None or not self._session:
+            raise Stop(f"{self.program} has no active session.")
         self._request = None
         reply, request = await self._turn(prompt)
         return reply, Receipt(
@@ -65,6 +82,8 @@ class Session:
         log.debug("%s ready session=%s", self.program, reference(self._session))
 
     async def read(self):
+        if self._process is None or self._process.stdout is None:
+            raise Stop(f"{self.program} has no output stream.")
         data = await self._process.stdout.readline()
         if not data:
             code = await self._process.wait()
@@ -79,6 +98,8 @@ class Session:
         return event
 
     async def send(self, data):
+        if self._process is None or self._process.stdin is None:
+            raise Stop(f"{self.program} has no input stream.")
         self._process.stdin.write(json.dumps(data, ensure_ascii=False).encode() + b"\n")
         await self._process.stdin.drain()
 
@@ -87,7 +108,8 @@ class Session:
         if p is None:
             return
         log.debug("%s closing pid=%s", self.program, p.pid)
-        p.stdin.close()
+        if p.stdin is not None:
+            p.stdin.close()
         # Also stop descendants of a CLI whose primary process already exited.
         for sig in (signal.SIGTERM, signal.SIGKILL):
             with contextlib.suppress(ProcessLookupError):
