@@ -22,10 +22,12 @@ class Delivery:
         addresses = {
             label: (m.provider, m.inbox if m.provider == "claude" else m.pid)
             for label, m in sessions.items()
+            if m.provider != "claude" or not claude.is_spare(m)
         }
         counts = Counter(addresses.values())
         states = {}
-        for label, member in sessions.items():
+        for label in addresses:
+            member = sessions[label]
             if member.provider == "claude" and not claude.available(member.inbox):
                 states[label] = "no inbox"
             elif counts[addresses[label]] > 1:
@@ -46,7 +48,9 @@ class Delivery:
         current = sessions.get(member.label)
         if not current or current != replace(member, state=current.state):
             raise Stop(f"{member.label} changed. No message sent.")
-        state = self.states(sessions)[member.label]
+        state = self.states(sessions).get(member.label)
+        if state is None:
+            raise Stop(f"{member.label} is a Claude standby worker. Choose a chat.")
         if state == "no inbox":
             raise Stop(f"No Claude inbox for {member.label}. Check /status and resume the chat.")
         if state == "ambiguous":

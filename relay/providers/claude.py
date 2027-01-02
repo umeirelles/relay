@@ -7,10 +7,24 @@ import stat
 import struct
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 
 from relay import Stop
 
 from .registry import TerminalSession
+
+
+def is_spare(member: TerminalSession) -> bool:
+    # Standby workers have real hooks and inboxes. A resumed chat can keep the
+    # same process name, so only trust an explicit flag for this session.
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    try:
+        info = json.loads((config / "sessions" / f"{member.pid}.json").read_bytes())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(info, dict) and info.get("sessionId") == member.native and info.get("spare") is True
+    )
 
 
 def available(path: str | None) -> bool:

@@ -611,6 +611,30 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         self.assertEqual(self.linked(), 0)
         self.assertTrue(self.deliveries.empty())
 
+    def test_claude_spare_is_hidden_and_cannot_receive_a_direct_message(self):
+        config = self.repo / ".test-claude"
+        self.env["CLAUDE_CONFIG_DIR"] = str(config)
+        record = config / "sessions" / f"{os.getpid()}.json"
+        record.parent.mkdir(parents=True)
+        for label in ("A1", "A2", "B1"):
+            self.hook(label, "SessionStart")
+        # Both simulated Claude hooks have the same parent. Only A2 is a spare.
+        info = dict(sessionId="native-A2", kind="bg", spare=True)
+        record.write_text(json.dumps(info))
+        proc, see = self.picker()
+        screen = see("q Cancel")
+        self.assertIn(b"A1 ", screen)
+        self.assertIn(b"B1 ", screen)
+        self.assertNotIn(b"A2 ", screen)
+        del info["spare"]
+        record.write_text(json.dumps(info))
+        see("A2 ")
+        see("\033[?1049l", b"q")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        record.write_text(json.dumps(dict(info, spare=True)))
+        self.relay("A2", "B1", "--message", "private", code=2)
+        self.assertTrue(self.deliveries.empty())
+
     def test_empty_message_is_rejected_before_linking(self):
         for label in ("A1", "B1"):
             self.hook(label, "SessionStart")
