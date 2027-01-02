@@ -5,7 +5,7 @@ or implement, including two sessions of the same CLI.
 
 ## Install
 
-Install with Homebrew on macOS or Linux.
+Install once with Homebrew on macOS or Linux.
 
 ```sh
 brew install umeirelles/tap/relay
@@ -19,12 +19,13 @@ Then run `brew update` and `brew upgrade umeirelles/tap/relay`.
 
 ## Connect
 
-1. Open two idle chats at your Git project root with `claude` or `codex`.
-2. Run `relay` in a third terminal there. Review the local hooks before
-   accepting. If a chat is missing, check `/hooks`. Your next normal prompt
-   can register it, or you can resume the chat.
-3. Use **↑/↓** and **Enter** to select the **reviewer**, then the
-   **implementer**. Confirm with **y**.
+1. Run `relay` at the Git project root. Review the local hooks on first use.
+   Each checkout can run its own pair.
+2. Open two chats there with `claude` or `codex`. For existing chats, check
+   `/hooks`. If a chat is missing, resume it with `claude --resume` or
+   `codex resume`. Codex may need one normal prompt after hook approval.
+3. Use **↑/↓** to highlight a chat. Press **Enter** when ready to select
+   the **reviewer**, then the **implementer**. Confirm with **y**.
 
 Start in either chat or use `--message` to prompt the reviewer. Relay adds
 no instructions and preserves permissions. After setup, two IDs skip the
@@ -50,7 +51,8 @@ Live turns use your CLI accounts and quota.
 
 Ask the reviewer to end with `RELAY_PAUSE` alone on the last line when done.
 That reply stays local. When forwarding pauses, the same pair stays selected.
-Once both chats are idle, type in either one to resume.
+Once both chats are idle, type in either one. **Forwarding resumed** shows
+which chat is active.
 
 ## Delivery
 

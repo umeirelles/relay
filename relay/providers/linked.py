@@ -34,9 +34,13 @@ class LinkedPair:
 
         handoffs = 0
         pause = False
+        show_resume = False
 
-        def on_wait(phase, new_guidance, issue):
-            nonlocal pause, handoffs
+        def on_wait(phase, target, new_guidance, issue):
+            nonlocal pause, handoffs, show_resume
+            if show_resume and phase in ("running", "done"):
+                emit(f"Forwarding resumed · Active chat {target}")
+                show_resume = False
             if self.awaiting and phase not in ("sent", "steering"):
                 member, notice = self.awaiting
                 if self.registry.confirmed(member):
@@ -44,6 +48,7 @@ class LinkedPair:
                 self.awaiting = None
             if issue:
                 pause = False
+                show_resume = True
                 emit(
                     f"Forwarding paused · {issue} · When both chats are idle, type in either to resume."
                 )
@@ -58,6 +63,7 @@ class LinkedPair:
                 self.awaiting = None
             elif key in ("", PAUSE_WORD) and phase == "held":
                 self.registry.discard_held()
+                show_resume = True
                 emit("Unsent reply discarded · Type in either chat to resume forwarding.")
             elif key in ("", PAUSE_WORD) and phase not in ("waiting", "paused"):
                 pause = True
@@ -76,6 +82,7 @@ class LinkedPair:
             if pause or reply is None:
                 if self.registry.pause(sender, reply):
                     pause = False
+                    show_resume = True
                     emit(
                         f"Forwarding paused · {sender.label}’s reply stayed local · Type in either chat to resume."
                     )

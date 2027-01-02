@@ -54,7 +54,7 @@ def event(registry: SessionRegistry, key: SessionKey, data: dict):
         reply = data.get("last_assistant_message")
         tasks = data.get("background_tasks")
         if not tasks:
-            registry.finish(key, request, "" if reply is None else reply)
+            label = registry.finish(key, request, "" if reply is None else reply)
         elif (
             key.provider == "claude"
             and isinstance(tasks, list)

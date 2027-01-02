@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "relay-local-preview"
-version = "0.6.0"
+version = "0.6.1"
 requires-python = ">=3.11"
 description = "Link two existing Codex or Claude Code sessions in a Git checkout"
 readme = "README.md"

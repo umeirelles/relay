@@ -1,6 +1,6 @@
 """Relay forwards replies between two existing terminal sessions."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 
 class Stop(Exception):

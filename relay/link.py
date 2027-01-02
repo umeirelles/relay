@@ -37,14 +37,21 @@ class Picker:
             if ready.get(member.label) != member:
                 del self.selected[i:]
                 break
-        self.options = {
-            label: m
-            for label, m in ready.items()
-            if m not in self.selected
-            and (self.selected or not self.reviewer or self.reviewer in (label.lower(), m.provider))
-        }
-        if self.focus not in self.options:
-            self.focus = next(iter(self.options), None)
+        # Keep working chats reachable with the arrows. Only idle chats can be selected.
+        self.rows = [
+            label
+            for label, state in states.items()
+            if state in ("ready", "working")
+            and sessions[label] not in self.selected
+            and (
+                self.selected
+                or not self.reviewer
+                or self.reviewer in (label.lower(), sessions[label].provider)
+            )
+        ]
+        self.options = {k: ready[k] for k in self.rows if k in ready}
+        if self.focus not in self.rows:
+            self.focus = next(iter(self.options), next(iter(self.rows), None))
 
     def press(self, key):
         if key == "back":
@@ -55,11 +62,11 @@ class Picker:
                 reviewer, writer = self.selected
                 return Selection(writer=writer, reviewer=reviewer)
         elif self.focus:
-            if key == "enter":
+            if key == "enter" and self.focus in self.options:
                 self.selected.append(self.options[self.focus])
                 self.focus = None
             elif key in ("up", "down"):
-                labels = list(self.options)
+                labels = self.rows
                 index = labels.index(self.focus) + (1 if key == "down" else -1)
                 self.focus = labels[index % len(labels)]
         return None
@@ -78,10 +85,7 @@ class Picker:
             rows.append(f"Implementer  {self.selected[1].label}  {self.selected[1].provider}")
             rows.extend(["", "y Connect    ← Back    q Cancel"])
         else:
-            if not states:
-                rows.append("Waiting for hooks. Open your chats at the project root.")
-                rows.append("Check /hooks in existing chats. They can register on your next prompt.")
-            elif "no inbox" in states.values():
+            if "no inbox" in states.values():
                 rows.append("Check Claude’s peer address in /status. Resume the chat if needed.")
             elif any(
                 state == "ambiguous" and sessions[k].provider == "claude" for k, state in states.items()
@@ -89,10 +93,17 @@ class Picker:
                 rows.append("Claude chats share an inbox. Resume the intended chat separately.")
             elif "ambiguous" in states.values():
                 rows.append("Run separate Codex chats with --no-daemon.")
-            elif len(states) == 1:
-                rows.append("Waiting for a second chat. Check /hooks in the missing chat.")
-            elif not self.options:
-                rows.append("Waiting for an eligible idle session…")
+            elif len(states) < 2:
+                rows.append(
+                    "Waiting for a second chat."
+                    if states
+                    else "Waiting for hooks. Open two chats here."
+                )
+                rows.append("Already running? Check /hooks. Resume missing chats at the project root.")
+                rows.append("Claude   claude --resume")
+                rows.append("Codex    codex resume · Review /hooks, then send a prompt if needed.")
+            elif not self.rows:
+                rows.append("Waiting for an eligible session…")
             if states:
                 rows.extend(["", "    ID    Agent     Joined    State"])
             labels = list(states)
@@ -106,7 +117,10 @@ class Picker:
                     state = "filtered"
                 mark = "›" if self.focus == label else " "
                 rows.append(f"  {mark} {label:<5} {m.provider:<9} {joined}  {state}")
-            rows.extend(["", "↑↓ Move   Enter Select   ← Back   q Cancel"])
+            select_hint = "Enter Select"
+            if self.focus and self.focus not in self.options:
+                select_hint = f"{self.focus} is working · Enter when ready"
+            rows.extend(["", f"↑↓ Move   {select_hint}   ← Back   q Cancel"])
         for i, row in enumerate(rows):
             text = row[: width - 1]
             rows[i] = f"\033[7m{text}\033[0m" if row.startswith("  ›") else text

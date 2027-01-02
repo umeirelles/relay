@@ -279,6 +279,7 @@ class SessionRegistry:
                 issue = row["body"] if row["phase"] == "paused" else None
                 on_wait(
                     row["phase"],
+                    row["target"],
                     queued is not None and queued != last_queued,
                     issue if issue != last_pause else None,
                 )
@@ -464,8 +465,26 @@ class SessionRegistry:
                 return None
             # A native notification can reuse the ongoing prompt ID. A real inbox
             # message can too, including while the implementer is using a tool.
-            if not expected and notification is not None and row["busy"] == reference(request):
-                return None
+            if not expected and notification is not None:
+                if row["busy"] == reference(request):
+                    return None
+                # Claude may fold an extra user prompt into ongoing tool work.
+                # Its next task notice then carries that newer prompt ID. Keep
+                # the original request on the link until a matching Stop.
+                if (
+                    notification
+                    and request
+                    and key.provider == "claude"
+                    and row["busy"] not in ("", "background")
+                    and link
+                    and link["phase"] == "running"
+                    and link["target"] == label
+                ):
+                    self._busy(label, request)
+                    diagnostics.record(
+                        db, f"{label} · Task notification during active turn · prompt changed"
+                    )
+                    return None
             self._busy(label, request)
             # After a Stop with jobs still running, Claude starts a fresh prompt.
             # Only a job named by that Stop can continue the same handoff.
@@ -537,7 +556,8 @@ class SessionRegistry:
                 match = "legacy paste" if legacy and pasted is not None else "exact text"
                 diagnostics.record(db, f"{label} · Receipt matched · {match}")
             elif first:
-                diagnostics.record(db, f"{label} · Started from {phase}")
+                action = "Forwarding resumed" if phase == "paused" else "Turn started"
+                diagnostics.record(db, f"{label} · {action}")
             db.execute("UPDATE link SET phase='running',target=?,request=?,body=NULL", (label, request))
         return None
 
@@ -598,9 +618,32 @@ class SessionRegistry:
                 "SELECT label,busy FROM sessions WHERE provider=? AND native=? AND pid=? AND busy IS NOT NULL",
                 key,
             ).fetchone()
-            if not row or (not closed and request and row["busy"] != reference(request)):
-                return
+            if not row:
+                # Hooks can load mid-turn. Register a new idle chat, never its earlier reply.
+                if (
+                    request
+                    and isinstance(reply, str)
+                    and not closed
+                    and not background
+                    and not db.execute(
+                        "SELECT 1 FROM sessions WHERE provider=? AND native=?", key[:2]
+                    ).fetchone()
+                ):
+                    return self._register(key)
+                return None
             label = row["label"]
+            if not closed and request:
+                matches = row["busy"] == reference(request)
+                if key.provider == "claude" and row["busy"] not in ("", "background"):
+                    turn = db.execute(
+                        "SELECT request FROM link WHERE phase='running' AND target=?", (label,)
+                    ).fetchone()
+                    # Only the original or latest hook ID may finish this turn.
+                    if turn and (matches or request == turn["request"]):
+                        request = turn["request"]
+                        matches = True
+                if not matches:
+                    return
             if background:
                 # Retire the previous prompt ID before a later notification starts a new one.
                 db.execute("UPDATE sessions SET busy='background' WHERE label=?", (label,))

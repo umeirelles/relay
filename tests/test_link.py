@@ -283,6 +283,7 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         out = proc.communicate(timeout=6)[0]
         self.assertNotIn("Private verdict", out)
         self.assertEqual(out.count("Forwarding paused ·"), 2)
+        self.assertEqual(out.count("Forwarding resumed ·"), 2)
 
     def test_enter_in_relay_terminal_pauses_without_interrupting_the_active_turn(self):
         keyboard, terminal = pty.openpty()
@@ -471,6 +472,35 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         proc.terminate()
         self.assertEqual(proc.wait(timeout=5), 130)
 
+    def test_arrows_reach_working_chat_and_keep_focus_when_ready(self):
+        self.hook("A1", "SessionStart")
+        self.hook("B1", "UserPromptSubmit", prompt="busy")
+        proc, see = self.picker()
+        see("› A1")
+        see("B1 is working", b"\x1b[B")
+        see("› A1", b"\r\x1bOA")
+        see("› B1", b"\x1bOB")
+        self.hook("B1", "Stop", last_assistant_message="local")
+        see("Enter Select")
+        see("Reviewer     B1", b"\r")
+        see("Implementer  A1", b"\r")
+        self.assertEqual(self.linked(), 0)
+        see("\033[?1049l", b"q")
+        self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_hook_loaded_mid_turn_registers_idle_without_forwarding_history(self):
+        for label in ("A1", "B1"):
+            self.assertEqual(self.hook(label, "Interrupt"), {})
+            result = self.hook(label, "Stop", last_assistant_message="old content")
+            self.assertIn(label, result["systemMessage"])
+            self.hook(label, "SessionEnd")
+            self.assertEqual(self.hook(label, "Stop", last_assistant_message="stale"), {})
+        with SessionRegistry(self.home) as registry:
+            self.assertEqual(registry.sessions(), {})
+            self.assertNotIn("old content", " ".join(registry._db.iterdump()))
+        self.assertTrue(self.deliveries.empty())
+        self.assertFalse((self.repo / ".git/queued").exists())
+
     def test_picker_cancels_without_linking_or_writing_hooks_without_consent(self):
         self.relay("remove")
         proc, see = self.picker()
@@ -490,6 +520,8 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         waiting = see("q Cancel", b"y\n")
         self.assertIn(b"local", setup)
         self.assertIn(b"/hooks", waiting)
+        self.assertIn(b"claude --resume", waiting)
+        self.assertIn(b"codex resume", waiting)
         self.assertNotIn(b"Joined", waiting)
         self.hook("B1", "UserPromptSubmit", prompt="hello")
         see("working")
@@ -718,6 +750,7 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         self.assertFalse((self.repo / ".git/queued").exists())
         self.assertTrue(self.deliveries.empty())
         self.hook("B1", "UserPromptSubmit", "new", prompt="start")
+        see("Forwarding resumed · Active chat B1")
         text = "  Test\r\nOlá 力\n  "
         self.hook("B1", "Stop", "new", last_assistant_message=text)
         see("Awaiting receipt")

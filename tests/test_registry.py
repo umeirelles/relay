@@ -280,6 +280,26 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual((sender.label, reply), ("A1", "verified"))
                 self.registry.detach()
 
+    def test_claude_notice_with_updated_prompt_id_preserves_active_turn(self):
+        notice = "<task-notification>\n<task-id>job1</task-id>\n</task-notification>"
+        for ids in (["B1", "A1"], ["A1", "B1"]):
+            for final_id in ("initial", "updated"):
+                with self.subTest(ids=ids, final_id=final_id):
+                    pair = choose(self.registry.sessions(), ids)
+                    self.registry.attach(pair)
+                    self.send("A1", "UserPromptSubmit", "initial", prompt="work")
+                    if pair.writer.label == "A1":
+                        self.send("B1", "UserPromptSubmit", "q", prompt="question")
+                        self.send("B1", "Stop", "q", last_assistant_message="private")
+                    self.send("A1", "UserPromptSubmit", "updated", prompt=notice)
+                    self.send("A1", "Stop", "stale", last_assistant_message="ignored")
+                    self.send("A1", "Stop", final_id, last_assistant_message="report")
+                    self.send("A1", "Stop", "updated", last_assistant_message="duplicate")
+                    sender, text = self.registry.reply(1)
+                    self.assertEqual((sender.label, text), ("A1", "report"))
+                    self.assertIsNone(self.registry.latest_guidance())
+                    self.registry.detach()
+
     def test_claude_rejoins_only_the_background_task_reported_by_stop(self):
         pair = choose(self.registry.sessions(), ["B1", "A1"])
         self.registry.attach(pair)
