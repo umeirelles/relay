@@ -1,39 +1,41 @@
 # Relay
 
-Relay connects two existing Codex or Claude Code chats in one Git checkout.
-**Pick the reviewer first and the implementer second.** Both can use the same
-CLI. Relay forwards final replies verbatim and preserves each chat’s tools,
-permissions and history.
+Relay forwards final replies between two Codex or Claude Code chats in Herdr.
+Both keep their tools, permissions and history. Either CLI can play either role.
 
 ## Install
 
-Use Herdr with the agents you already sign in to. Relay needs no separate login.
+Install Relay 0.5.1 with Homebrew on macOS or Linux.
 
-- **Current preview** on macOS or Linux with Git and Python 3.11+ — `pipx install git+https://github.com/umeirelles/relay.git`
-- **Homebrew** on macOS or Linux — `brew install umeirelles/tap/relay`
+```sh
+brew update
+brew install umeirelles/tap/relay
+relay --version
+```
 
-Check `relay --version`. These instructions cover 0.5.1. If Homebrew still
-provides 0.5.0, use the preview or run `python3 /path/to/relay-05` from source.
+For pipx with Git and Python 3.11+, run
+`pipx install git+https://github.com/umeirelles/relay.git`.
+
+Relay uses your existing CLI logins. Check `herdr integration status` and
+enable missing integrations with `herdr integration install codex` or
+`herdr integration install claude`.
 
 ## Connect two chats
 
-1. Check `herdr integration status`. Enable the integrations you need with
-   `herdr integration install codex` or `herdr integration install claude`.
-2. In a third pane at the project root, run `relay`. On first use, review
-   the prompt to install local hooks. Leave the picker open.
-3. Use **↑/↓** and **Enter** to choose the reviewer, then the implementer.
-   The picker refreshes automatically and skips busy chats. Press **y** to
-   connect, **←** to go back or **q** to cancel.
+1. At the same Git project root, use two existing Herdr chats or start
+   new ones with `claude` or `codex --no-daemon`.
+2. Run `relay` in a third pane there. On first use, review the prompt to
+   install local hooks. The picker refreshes as chats register.
+3. Use **↑/↓** and **Enter** to select the **reviewer first**, then the
+   **implementer**. Press **y** to connect, **←** to go back or **q** to cancel.
 
-If a chat is missing, check its hook permissions and reopen it at the same
-project root with `claude --resume` or `codex --no-daemon resume`. For new
-chats, start `claude` or `codex --no-daemon` in each agent pane.
+Only idle chats are selectable. If a chat is missing, check its hook permissions
+and resume it at the project root with `claude --resume` or `codex --no-daemon resume`.
 
 ## Start a review
 
-Type in either chat or use `--message` to start with the reviewer.
-`--reviewer` filters the picker. After setup, two IDs bypass the picker
-and confirmation.
+Start in either chat or send `--message` to the reviewer. `--reviewer` filters
+the picker. After setup, two IDs skip selection and confirmation.
 
 ```sh
 relay --reviewer codex --message "Plan the change, ask Claude to implement it, then review."
@@ -45,9 +47,9 @@ relay A1 A2   # Claude reviews Claude
 
 ## While linked
 
-Talk privately to the reviewer while the implementer works. If a report arrives
-mid-conversation, Relay waits, delivers it to the reviewer, then forwards the
-review automatically. Keep Claude’s prompt clear for delivery.
+Talk privately to the reviewer while the implementer works. Relay delivers
+the report when the reviewer is ready, then forwards the review automatically.
+Keep Claude’s prompt clear for delivery.
 
 | In the Relay pane | Action |
 |---|---|
@@ -55,8 +57,15 @@ review automatically. Keep Claude’s prompt clear for delivery.
 | **Enter** | Pause forwarding or discard a held reply. |
 | **Ctrl+C** | Disconnect and leave both chats open. |
 
-To prevent acknowledgment loops, ask the reviewer to end with `RELAY_PAUSE`
-alone on the last line. That reply stays local. Type in either idle chat to
-resume. Live turns share messages with providers and consume quota.
+To prevent loops, ask the reviewer to end with `RELAY_PAUSE` on its own line.
+That reply stays local. Type in either idle chat to resume. Live turns share
+messages with providers and consume quota.
 
-After disconnecting, run `relay remove` to restore the previous hook settings.
+## Upgrade or remove hooks
+
+To upgrade from 0.5.0, disconnect with **Ctrl+C**, then run `brew update`
+and `brew upgrade umeirelles/tap/relay`. In each checkout with old hooks,
+run `relay remove`, then `relay` to install the new hooks. Reopen the chats.
+
+Before uninstalling, run `relay remove` in each configured checkout. This
+restores previous settings and preserves chat history, including earlier instructions.
