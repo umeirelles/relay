@@ -1,46 +1,42 @@
 # Repository Guidelines
 
-## Relay workflows
+## Relay workflow
 
-Relay handles one task per checkout. Approval leaves edits unstaged. Relay never
-commits, pushes or queues tasks. See `README.md` for setup and recovery.
+Run `relay` in a trusted Git checkout. Ask before installing local hooks on
+first use. Refresh the picker as Herdr panes register. Require two distinct,
+idle sessions in this checkout. Select the reviewer first, the implementer
+second, then confirm with **y**. Either CLI can play either role. After setup,
+`relay B1 A2` connects directly with B1 reviewing A2. Use `--reviewer` only
+with the picker. Run `relay remove` after disconnecting to restore settings.
 
-- With `relay link --reviewer codex --message "Fix the parser"`, Codex plans
-  and reviews. Claude implements. Confirm before sharing existing edits for review.
-- Without `--message`, either terminal can start. Roles stay fixed. Link one idle
-  Claude and one idle Codex. Ignore other conversations.
-- `relay codex "task"` starts managed sessions with Codex implementing.
-  `relay claude "task"` swaps roles.
+Send `--message` to the reviewer. Otherwise either terminal can start. Forward
+final replies verbatim and preserve each session’s tools and permissions.
+Keep reviewer side conversations private while the implementer works. Only
+**s + Enter** sends the latest private reply. Deliver the implementer’s report
+when the reviewer is ready and forward the resulting review automatically.
+A final standalone `RELAY_PAUSE` keeps the reply local and the pair linked.
 
-## Architecture and invariants
+## Code organization
 
-- `relay/link.py` handles selection and consent. In `relay/providers/`, `hooks.py`
-  translates events, `registry.py` restricts delivery to the pair and
-  `linked.py` dispatches turns. Match successful native completions to the active
-  session and request. Ignore stale replies. Never infer completion from silence or terminal text.
-- `conversation.py` forwards ordinary prose intact. Allow questions, disagreement
-  and unchanged patches. Avoid mandatory templates and progress heuristics.
-  Only reviewers may end with `APPROVED` on its own line. Either agent can
-  request input with `BLOCKED`. Preserve legacy `HANDOFF` and `FAILED`.
-- `model.py` validates transitions. `workflow.py` coordinates both modes. Journal
-  dispatch before acting. Adopt state only after `storage.py` commits state and
-  event together in SQLite. Preserve the original error if saving fails.
-- `workspace.py` locks the checkout. Reverify the same nonempty patch after
-  managed sessions close or linked sessions detach. Require configured checks
-  to pass. Reuse passes only within one run for identical patches. Show failures to both agents.
-- Resume in fresh sessions and recheck pending reviews. Interrupted writes and
-  checks require `--retry`. Reserve `--keep-edits` for interrupted writers.
-  Match `terminal.py` recovery advice to the checkout. Exclude private content
-  and raw provider IDs from traces.
+- `relay/cli.py` handles commands. `workspace.py` locks the checkout,
+  `hook_config.py` installs reversible hooks and `link.py` selects the pair.
+- In `relay/providers/`, `hooks.py` observes native events and `registry.py`
+  matches session and request IDs in SQLite. Ignore stale replies. Never
+  infer completion from silence or terminal text.
+- `linked.py` coordinates delivery. Verify the pane in `herdr.py` before using
+  the Codex queue or Claude prompt. Pause on uncertain delivery without
+  retrying or disconnecting. Keep private content and provider IDs out of logs.
 
 ## Development and testing
 
-Check Git status and recent commits. Preserve unrelated edits. Prefer existing
-modules and the Python 3.11+ standard library. Use four spaces, `snake_case`
-functions and `PascalCase` classes. Explain non-obvious decisions.
+Check Git status and recent commits. Preserve unrelated edits. Use the Python
+3.11+ standard library, four spaces, `snake_case` functions and `PascalCase`
+classes. Test selection and turn handling in `tests/test_registry.py`. Exercise
+the picker, hooks and delivery through the CLI in `tests/test_link.py`. Cover
+both mixed pairs and same-CLI pairs. Keep tests offline with simulated panes.
 
-Test failures directly in `tests/test_*.py`. Reserve subprocesses for process
-behavior, handoffs and recovery. Run the full suite before committing. Ruff is optional.
+Run `python3 -B . --help` to check command examples. Run the full suite before
+committing. Ruff is optional.
 
 ```sh
 python3 -B -m unittest discover -s tests
@@ -50,7 +46,6 @@ ruff format --check --no-cache .
 
 ## Commits and pull requests
 
-Use imperative subjects. Describe changes and distinguish scripted tests from
-live trials. Live calls consume quota. Run `relay doctor` first, then verify
-both role orders, stable session references in `relay log --verbose`, automatic
-handoffs and approval in a disposable checkout.
+Use imperative subjects. Explain the behavior change and distinguish scripted
+checks from live trials. Live turns consume quota. Check Herdr integrations
+and use a disposable checkout. See `README.md` for setup and controls.

@@ -1,104 +1,149 @@
-"""Choose a pair, confirm the checkout and prepare one linked task."""
+"""Pick a reviewer and an implementer from live sessions in this checkout."""
 
 import os
+import select
+import shutil
+import sys
+import termios
 import time
+import tty
 from pathlib import Path
 
-from .model import PEER, Job, Stop
-from .providers.linked import LinkedPair
+from . import Stop
+from .providers.herdr import Herdr
 from .providers.registry import Selection, SessionRegistry, TerminalSession
-from .terminal import say, stream
-from .workspace import checkout, git, snapshot
 
 
-def show_sessions(sessions: dict[str, TerminalSession]):
-    if not sessions:
-        raise Stop(
-            "No sessions. Start both CLIs here or reopen saved chats with claude --resume and codex resume."
-        )
-    say(f"Relay · {os.getcwd()}")
-    say("  ID      Agent      Started    State")
-    for member in sessions.values():
-        started = time.strftime("%H:%M:%S", time.localtime(member.started))
-        say(f"  {member.label:<7} {member.provider:<10} {started}   {member.state}")
-
-
-def choose(sessions: dict[str, TerminalSession], labels, reviewer: str) -> Selection:
-    if labels and len(labels) != 2:
-        raise Stop("Choose exactly two IDs, one Claude and one Codex.")
-    if not labels:
-        show_sessions(sessions)
-        labels = []
-        try:
-            for provider, role in [(PEER[reviewer], "implementer"), (reviewer, "reviewer")]:
-                options = [
-                    s.label for s in sessions.values() if s.provider == provider and s.state == "idle"
-                ]
-                if not options:
-                    raise Stop(f"No idle {provider} session. Wait for it to finish or launch one.")
-                label = (
-                    options[0]
-                    if len(options) == 1
-                    else input(f"{provider} {role} ID ({', '.join(options)}) > ").strip().upper()
-                )
-                if label not in options:
-                    raise Stop("Choose an available session from the list.")
-                labels.append(label)
-            say(f"{labels[0]} implements · {labels[1]} reviews")
-            if input("Connect these two? [y/N] ").strip().lower() not in ("y", "yes"):
-                raise Stop("Connection cancelled.")
-        except EOFError:
-            raise Stop("No selection. Pass two session IDs or run interactively.") from None
-
+def choose(sessions: dict[str, TerminalSession], labels: list[str]) -> Selection:
+    if len(labels) != 2:
+        raise Stop("Choose the reviewer first, then the implementer.")
     try:
-        first, second = (sessions[label.upper()] for label in labels)
+        reviewer, writer = (sessions[label.upper()] for label in labels)
     except KeyError:
-        raise Stop("Unknown or closed session. Check relay sessions in this checkout.") from None
-    return Selection(second, first) if first.provider == reviewer else Selection(first, second)
+        raise Stop("Unknown or closed session. Run relay to see available chats.") from None
+    return Selection(writer=writer, reviewer=reviewer)
 
 
-def prepare_link(
-    registry: SessionRegistry,
-    home: Path,
-    *,
-    labels: list[str],
-    reviewer: str,
-    check: tuple[str, ...] | None,
-    timeout: float,
-    message: str | None,
-) -> tuple[Job, LinkedPair]:
-    """An explicit CLI message reserves the first turn for the reviewer."""
-    if message is not None and not message.strip():
-        raise Stop("Provide a non-empty --message or omit it to start in either terminal.")
-    selection = choose(registry.sessions(), labels, reviewer)
-    base, _, _ = checkout()
-    key, patch = snapshot(home, base)
-    if patch:
-        stream(git("status", "--short", "--untracked-files=all").decode(errors="replace").rstrip())
-        try:
-            answer = input(
-                "Include all these edits in the task and share their diff with both agents? [y/N] "
-            )
-        except EOFError:
-            answer = ""
-        if answer.strip().lower() not in ("y", "yes"):
-            raise Stop("Link cancelled. Existing edits left untouched.")
-    pair = LinkedPair(registry, selection, timeout, native_prompt=message is None)
-    registry.attach(selection, native_prompt=pair.native_prompt)
-    say(f"Linked · {selection.writer.label} implements · {selection.reviewer.label} reviews")
-    if message is None:
-        say("Start or continue a task in either terminal. Ctrl+C here disconnects both sessions.")
-        initiator, task = registry.first_prompt(timeout)
-    else:
-        initiator, task = selection.reviewer, message
-    if snapshot(home, base)[0] != key:
-        raise Stop("Checkout changed before the task started.")
-    job = Job.start(
-        task=task,
-        base=base,
-        executor=selection.writer.provider,
-        initiator=initiator.provider,
-        check=check,
-        patch=key,
+class Picker:
+    def __init__(self, reviewer: str | None):
+        self.reviewer = reviewer
+        self.selected: list[TerminalSession] = []
+        self.focus: str | None = None
+
+    def refresh(self, sessions, states):
+        # Never carry a selection across a restart, even if the label was reused.
+        ready = {label: sessions[label] for label, state in states.items() if state == "ready"}
+        for i, member in enumerate(self.selected):
+            if ready.get(member.label) != member:
+                del self.selected[i:]
+                break
+        self.options = {
+            label: m
+            for label, m in ready.items()
+            if m not in self.selected
+            and (self.selected or not self.reviewer or self.reviewer in (label.lower(), m.provider))
+        }
+        if self.focus not in self.options:
+            self.focus = next(iter(self.options), None)
+
+    def press(self, key):
+        if key == "back":
+            if self.selected:
+                self.focus = self.selected.pop().label
+        elif len(self.selected) == 2:
+            if key == "y":
+                reviewer, writer = self.selected
+                return Selection(writer=writer, reviewer=reviewer)
+        elif self.focus:
+            if key == "enter":
+                self.selected.append(self.options[self.focus])
+                self.focus = None
+            elif key in ("up", "down"):
+                labels = list(self.options)
+                index = labels.index(self.focus) + (1 if key == "down" else -1)
+                self.focus = labels[index % len(labels)]
+        return None
+
+    def render(self, sessions, states, missing):
+        step = len(self.selected)
+        title = ("1/2  Choose reviewer", "2/2  Choose implementer", "Connect these sessions?")[step]
+        if not step and self.reviewer:
+            title += f"  ({self.reviewer})"
+        folder = "".join(c for c in Path.cwd().name if c.isprintable())
+        width, height = shutil.get_terminal_size()
+        rows = [f"Relay  ·  {folder}", "", title]
+        if step:
+            rows.append(f"Reviewer     {self.selected[0].label}  {self.selected[0].provider}")
+        if step == 2:
+            rows.append(f"Implementer  {self.selected[1].label}  {self.selected[1].provider}")
+            rows.extend(["", "y Connect    ← Back    q Cancel"])
+        else:
+            if missing:
+                panes = ", ".join(f"{count} {name}" for name, count in missing.items())
+                rows.append(f"Waiting for hooks · {panes}. Review hooks or resume these chats.")
+            if "ambiguous" in states.values():
+                rows.append("Check duplicate panes. Use codex --no-daemon for separate Codex chats.")
+            if not states:
+                rows.append("Start or resume chats in Herdr here. Check herdr integration status.")
+            elif not self.options:
+                rows.append("Waiting for an eligible idle session…")
+            rows.extend(["", "    ID    Agent     Joined    State"])
+            labels = list(states)
+            count = max(1, height - len(rows) - 3)
+            start = max(0, labels.index(self.focus) - count + 1) if self.focus else 0
+            for label in labels[start : start + count]:
+                m = sessions[label]
+                joined = time.strftime("%H:%M:%S", time.localtime(m.started))
+                state = "reviewer" if m in self.selected else states[label]
+                if state == "ready" and label not in self.options:
+                    state = "filtered"
+                mark = "›" if self.focus == label else " "
+                rows.append(f"  {mark} {label:<5} {m.provider:<9} {joined}  {state}")
+            rows.extend(["", "↑↓ Move   Enter Select   ← Back   q Cancel"])
+        for i, row in enumerate(rows):
+            text = row[: width - 1]
+            rows[i] = f"\033[7m{text}\033[0m" if row.startswith("  ›") else text
+        return "\n".join(rows)
+
+
+def _key(fd):
+    if not select.select([fd], [], [], 0.6)[0]:
+        return ""
+    c = os.read(fd, 1).lower()
+    if c == b"\x1b":
+        if not select.select([fd], [], [], 0.08)[0]:
+            return "q"
+        if os.read(fd, 1) in (b"[", b"O") and select.select([fd], [], [], 0.08)[0]:
+            return {b"A": "up", b"B": "down", b"D": "back"}.get(os.read(fd, 1), "")
+    return {b"\r": "enter", b"\n": "enter", b"\x7f": "back", b"\x04": "q", b"": "q"}.get(
+        c, c.decode("ascii", "ignore")
     )
-    return job, pair
+
+
+def pick(registry: SessionRegistry, reviewer: str | None) -> Selection | None:
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise Stop("Use a terminal for the picker or pass REVIEWER IMPLEMENTER IDs.")
+    menu = Picker(reviewer)
+    herdr = Herdr()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    last = None
+    try:
+        tty.setcbreak(fd)
+        print("\033[?1049h\033[?25l", end="", flush=True)
+        while True:
+            sessions = registry.sessions()
+            states, missing = herdr.discover(sessions)
+            menu.refresh(sessions, states)
+            view = menu.render(sessions, states, missing)
+            if view != last:
+                print("\033[H\033[2J" + view, end="", flush=True)
+                last = view
+            key = _key(fd)
+            if key == "q":
+                return None
+            if pair := menu.press(key):
+                return pair
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
+        print("\033[?25h\033[?1049l", end="", flush=True)

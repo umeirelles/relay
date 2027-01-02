@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "relay-local-preview"
-version = "0.5.0"
+version = "0.5.1"
 requires-python = ">=3.11"
-description = "One local coding task with an executor and an independent reviewer"
+description = "Link two existing Codex or Claude Code sessions in Herdr"
 readme = "README.md"
 dependencies = []
 

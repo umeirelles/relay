@@ -1,104 +1,75 @@
-"""Translate native CLI hooks and their responses at the process boundary."""
+"""Observe CLI turns. A session label is the only output shown by these hooks."""
 
-import fcntl
 import json
 import os
 import re
 import sys
-import time
 from pathlib import Path
 
-from relay.model import Stop, reference
-
-from .registry import SessionKey, SessionRegistry, alive
-
-WAKE = re.compile(r"\brelay-wake-[a-f0-9]{32}\b")
+from .registry import SessionKey, SessionRegistry
 
 
-def unwrap(text):
-    # Only unwrap a complete matching Claude paste envelope.
-    match = re.fullmatch(
-        r'\s*<pasted_content id="([\da-f]+)">\n(.*)\n</pasted_content id="\1">\s*', text, re.S
+def claude_prompt(prompt: str) -> tuple[str, str | None]:
+    """Return pasted text or the task ID of a native Claude notification."""
+    paste = re.fullmatch(
+        r'\s*<pasted_content id="([\da-f]+)">\n(.*)\n</pasted_content id="\1">\s*', prompt, re.S
     )
-    return match[2] if match else text
-
-
-def context(message, label):
-    return dict(
-        systemMessage=f"Relay · {label}",
-        hookSpecificOutput=dict(hookEventName="UserPromptSubmit", additionalContext=message),
-    )
-
-
-def submit(registry: SessionRegistry, key: SessionKey, request, prompt):
-    notification = "<task-notification>" in prompt
-    wake = (
-        WAKE.search(prompt)
-        if key.provider == "claude" and notification
-        else WAKE.fullmatch(prompt.strip())
-    )
-    marker = wake[0] if wake and (key.provider == "codex" or notification) else None
-    if key.provider == "claude":
-        prompt = unwrap(prompt)
-    try:
-        result = registry.submit(key, request, prompt, marker, bool(wake or notification))
-        if result is None:
-            return {}
-        if result.kind == "registered":
-            return {"systemMessage": f"Relay · Session {result.label}"}
-        if result.kind == "first":
-            role, message = registry.first_context(result.label, request)
-            return context(message, f"{result.label} · {role}")
-        return context(result.message, f"{result.label} · Incoming handoff")
-    except Stop as exc:
-        return {"decision": "block", "reason": str(exc)}
+    if paste:
+        return paste[2], None
+    text = prompt.lstrip()
+    if text.startswith("<task-notification>"):
+        task = re.match(r"<task-notification>\s*<task-id>([^<\s]+)</task-id>", text)
+        return prompt, task[1] if task else ""
+    # A delegated agent can return its report before the matching task notification.
+    if text.startswith(("Another Claude session sent a message:", "<agent-message ")):
+        agent = re.match(
+            r"(?:Another Claude session sent a message:\s*)?"
+            r'<agent-message from="([^"\s]+)">\s*\[Subagent hand-back\]',
+            text,
+        )
+        return prompt, agent[1] if agent else ""
+    return prompt, None
 
 
 def event(registry: SessionRegistry, key: SessionKey, data: dict):
     name = data["hook_event_name"]
     request = data.get("turn_id" if key.provider == "codex" else "prompt_id")
+    label = None
     if name == "SessionStart":
         label = registry.register(key, compact=data.get("source") == "compact")
-        return {"systemMessage": f"Relay · Session {label}"}
-    if name == "UserPromptSubmit":
-        return submit(registry, key, request, data.get("prompt", ""))
-    if name == "PreToolUse" and registry.reviewing(key):
-        return dict(
-            hookSpecificOutput=dict(
-                hookEventName="PreToolUse",
-                permissionDecision="deny",
-                permissionDecisionReason="Relay review is read-only. Review the supplied patch without tools.",
+    elif name == "UserPromptSubmit":
+        prompt = data.get("prompt", "")
+        notification = None
+        if key.provider == "claude":
+            prompt, notification = claude_prompt(prompt)
+        label = registry.submit(key, request, prompt, notification=notification)
+    elif name == "Stop" and request:
+        # A successful turn may have no text. Keep None reserved for failed
+        # or interrupted turns in the registry.
+        reply = data.get("last_assistant_message")
+        tasks = data.get("background_tasks")
+        if not tasks:
+            registry.finish(key, request, "" if reply is None else reply)
+        elif (
+            key.provider == "claude"
+            and isinstance(tasks, list)
+            and all(
+                isinstance(task, dict)
+                and task.get("status") == "running"
+                and isinstance(task.get("id"), str)
+                and task["id"]
+                for task in tasks
             )
-        )
-    if name == "Stop" and request:
-        registry.finish(
-            key,
-            request,
-            data.get("last_assistant_message"),
-            background=bool(data.get("background_tasks")),
-        )
-    if name in ("Interrupt", "StopFailure", "SessionEnd"):
+        ):
+            registry.finish(key, request, background=[task["id"] for task in tasks])
+        else:
+            registry.finish(key, request)
+    elif name in ("Interrupt", "StopFailure", "SessionEnd"):
         registry.finish(key, request, closed=name == "SessionEnd")
-    return {}
+    return {"systemMessage": f"Relay · Session {label}"} if label else {}
 
 
-def listen(registry: SessionRegistry, home: Path, key: SessionKey):
-    # Claude's asynchronous SessionStart and Stop hooks may overlap. Only one may wake it.
-    with (home / ("listener-" + reference(key.native))).open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return 0
-        while alive(key.pid) and (home / "hooks.json").exists():
-            token = registry.claim_wakeup(key)
-            if token:
-                print(token, file=sys.stderr)
-                return 2
-            time.sleep(0.25)
-    return 0
-
-
-def hook(home, root, provider, mode="event"):
+def hook(home, root, provider):
     data = json.load(sys.stdin)
     if (
         data.get("agent_id")
@@ -110,7 +81,5 @@ def hook(home, root, provider, mode="event"):
         return 0
     key = SessionKey(provider, data["session_id"], os.getppid())
     with SessionRegistry(home) as registry:
-        if mode == "listen":
-            return listen(registry, home, key)
         print(json.dumps(event(registry, key, data)))
     return 0

@@ -9,12 +9,12 @@ import tempfile
 from hashlib import sha256
 from pathlib import Path
 
-from .model import Stop
-from .terminal import say
+from . import Stop, say
+from .providers.registry import SessionRegistry
 from .workspace import git
 
 FILES = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json"}
-EVENTS = ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop", "Interrupt", "SessionEnd")
+EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "Interrupt", "SessionEnd")
 
 
 def configured(provider, home, original):
@@ -28,18 +28,10 @@ def configured(provider, home, original):
         raise Stop(f"Invalid hook settings in {FILES[provider]}.")
     hooks = settings.setdefault("hooks", {})
     for event in EVENTS + (("StopFailure",) if provider == "claude" else ()):
-        handlers: list[dict[str, str | int | bool]] = [{"type": "command", "command": command}]
-        if event == "UserPromptSubmit":
-            # A reviewer starting with existing edits waits for the configured check.
-            handlers[0]["timeout"] = 86400
-        if provider == "claude" and event in ("SessionStart", "Stop"):
-            handlers.append(
-                dict(type="command", command=command + " listen", asyncRewake=True, timeout=86400)
-            )
         groups = hooks.setdefault(event, [])
         if not isinstance(groups, list):
             raise Stop(f"Invalid {event} settings in {FILES[provider]}.")
-        groups.append({"hooks": handlers})
+        groups.append({"hooks": [{"type": "command", "command": command}]})
     return json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -78,7 +70,7 @@ def configure(home, action):
         extra = saved["extra"].encode()
     else:
         if manifest.exists():
-            raise Stop("Relay hooks already installed. Run relay hooks remove before reinstalling.")
+            raise Stop("Relay hooks already installed. Run relay remove before reinstalling.")
         after = {p: configured(p, home, text) for p, text in before.items()}
         extra = b""
         for p, filename in FILES.items():
@@ -105,6 +97,8 @@ def configure(home, action):
         for p, name in FILES.items():
             replace(Path(name), after[p])
         if action == "install":
+            with SessionRegistry(home) as registry:
+                registry.reset()
             digests = {p: sha256(t.encode()).hexdigest() for p, t in after.items()}
             replace(manifest, json.dumps(dict(before=before, installed=digests, extra=extra.decode())))
         else:
@@ -120,7 +114,7 @@ def configure(home, action):
         raise
     if action == "install":
         say(
-            "Hooks installed. Launch claude and codex in this checkout root and review any trust prompts."
+            "Hooks installed. Start or resume two chats in Herdr at the checkout root and review any trust prompts."
         )
     else:
         say("Hooks removed. Restart open sessions to unload their configuration.")
