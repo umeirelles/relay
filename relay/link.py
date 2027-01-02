@@ -10,7 +10,7 @@ import tty
 from pathlib import Path
 
 from . import Stop
-from .providers.herdr import Herdr
+from .providers.delivery import Delivery
 from .providers.registry import Selection, SessionRegistry, TerminalSession
 
 
@@ -64,7 +64,7 @@ class Picker:
                 self.focus = labels[index % len(labels)]
         return None
 
-    def render(self, sessions, states, missing):
+    def render(self, sessions, states):
         step = len(self.selected)
         title = ("1/2  Choose reviewer", "2/2  Choose implementer", "Connect these sessions?")[step]
         if not step and self.reviewer:
@@ -78,16 +78,23 @@ class Picker:
             rows.append(f"Implementer  {self.selected[1].label}  {self.selected[1].provider}")
             rows.extend(["", "y Connect    ← Back    q Cancel"])
         else:
-            if missing:
-                panes = ", ".join(f"{count} {name}" for name, count in missing.items())
-                rows.append(f"Waiting for hooks · {panes}. Review hooks or resume these chats.")
-            if "ambiguous" in states.values():
-                rows.append("Check duplicate panes. Use codex --no-daemon for separate Codex chats.")
             if not states:
-                rows.append("Start or resume chats in Herdr here. Check herdr integration status.")
+                rows.append("Waiting for hooks. Open your chats at the project root.")
+                rows.append("Check /hooks in existing chats. They can register on your next prompt.")
+            elif "no inbox" in states.values():
+                rows.append("Check Claude’s peer address in /status. Resume the chat if needed.")
+            elif any(
+                state == "ambiguous" and sessions[k].provider == "claude" for k, state in states.items()
+            ):
+                rows.append("Claude chats share an inbox. Resume the intended chat separately.")
+            elif "ambiguous" in states.values():
+                rows.append("Run separate Codex chats with --no-daemon.")
+            elif len(states) == 1:
+                rows.append("Waiting for a second chat. Check /hooks in the missing chat.")
             elif not self.options:
                 rows.append("Waiting for an eligible idle session…")
-            rows.extend(["", "    ID    Agent     Joined    State"])
+            if states:
+                rows.extend(["", "    ID    Agent     Joined    State"])
             labels = list(states)
             count = max(1, height - len(rows) - 3)
             start = max(0, labels.index(self.focus) - count + 1) if self.focus else 0
@@ -124,7 +131,6 @@ def pick(registry: SessionRegistry, reviewer: str | None) -> Selection | None:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise Stop("Use a terminal for the picker or pass REVIEWER IMPLEMENTER IDs.")
     menu = Picker(reviewer)
-    herdr = Herdr()
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     last = None
@@ -133,9 +139,9 @@ def pick(registry: SessionRegistry, reviewer: str | None) -> Selection | None:
         print("\033[?1049h\033[?25l", end="", flush=True)
         while True:
             sessions = registry.sessions()
-            states, missing = herdr.discover(sessions)
+            states = Delivery.states(sessions)
             menu.refresh(sessions, states)
-            view = menu.render(sessions, states, missing)
+            view = menu.render(sessions, states)
             if view != last:
                 print("\033[H\033[2J" + view, end="", flush=True)
                 last = view

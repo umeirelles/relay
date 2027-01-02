@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 
 from relay.hook_config import FILES
-from relay.providers.registry import SessionRegistry
+from relay.providers.registry import Selection, SessionKey, SessionRegistry
 
 CLI = str(Path(__file__).resolve().parents[1])
 
@@ -40,48 +40,24 @@ class LinkTests(unittest.TestCase):
             self.env.pop(name, None)
         self.git("init", "-q")
         self.home = self.repo / ".git/relay-05"
-        self.panes = {
-            name: dict(
-                pane_id="pane-" + name,
-                agent="claude" if name.startswith("A") else "codex",
-                agent_status="idle",
-                cwd=str(self.repo),
-                agent_session=dict(kind="id", value="native-" + name),
-            )
-            for name in ("A1", "A2", "B1", "B2", "B3")
-        }
-        self.screen = "──────\n❯\n──────\n"
-        self.lagging = None
+        self.env.pop("CLAUDE_CODE_MESSAGING_SOCKET", None)
+        self.parents = {}
+        self.labels = ("A1", "A2", "B1", "B2", "B3")
         self.deliveries = queue.Queue()
+        self.paths = {label: str(root / label) for label in ("A1", "A2")}
         owner = self
 
-        class Handler(socketserver.StreamRequestHandler):
+        class Inbox(socketserver.StreamRequestHandler):
             def handle(self):
-                request = json.loads(self.rfile.readline())
-                params = request["params"]
-                match request["method"]:
-                    case "agent.list":
-                        result = dict(agents=list(owner.panes.values()))
-                        if owner.lagging:
-                            name = owner.lagging
-                            owner.panes[name] = owner.panes[name] | {"agent_status": "done"}
-                            owner.lagging = None
-                    case "agent.read":
-                        result = dict(read=dict(text=owner.screen))
-                    case "agent.prompt":
-                        owner.deliveries.put(params)
-                        result = dict(type="agent_prompted")
-                    case _:
-                        raise AssertionError(request["method"])
-                self.wfile.write(json.dumps(dict(id=request["id"], result=result)).encode() + b"\n")
+                line = self.rfile.readline()
+                if line:
+                    owner.deliveries.put((self.server.server_address, json.loads(line)))
 
-        self.env["HERDR_SOCKET_PATH"] = str(self.repo.parent / "s")
-        server = self.enterContext(
-            socketserver.UnixStreamServer(self.env["HERDR_SOCKET_PATH"], Handler)
-        )
-        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
-        thread.start()
-        self.addCleanup(server.shutdown)
+        for path in self.paths.values():
+            server = self.enterContext(socketserver.UnixStreamServer(path, Inbox))
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            self.addCleanup(server.shutdown)
         self.install()
         self.commands = {
             p: json.loads((self.repo / file).read_text())["hooks"] for p, file in FILES.items()
@@ -100,6 +76,10 @@ assert json.loads(sys.stdin.readline())["method"] == "initialized"
 request = json.loads(sys.stdin.readline())
 assert request["method"] == "thread/queue/add"
 params = request["params"]
+if Path(".git/empty").exists():
+    error = dict(code=-32603, message="no rollout found for thread id " + params["threadId"])
+    print(json.dumps(dict(id=2, error=error)), flush=True)
+    sys.exit()
 p=Path(".git/queued")
 p.with_suffix(".tmp").write_text(json.dumps(params))
 p.with_suffix(".tmp").replace(p)
@@ -173,19 +153,41 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         self.assertNotIn("Traceback", p.stderr)
         return p.stdout
 
-    def hook(self, label, kind, req="r0", **extra):
+    def hook(self, label, kind, req="r0", *, parent=None, **extra):
         provider = "claude" if label.startswith("A") else "codex"
         data = dict(hook_event_name=kind, session_id="native-" + label, cwd=str(self.repo), **extra)
         data["prompt_id" if provider == "claude" else "turn_id"] = req
         command = self.commands[provider][kind][-1]["hooks"][0]["command"]
+        if provider == "codex":
+            # Give each simulated CLI its own long-lived parent for hook identity.
+            name = parent or label
+            if name not in self.parents:
+                process = sp.Popen(["sh"], stdin=sp.PIPE, stdout=sp.PIPE, **self.options)
+                self.addCleanup(process.communicate, timeout=5)
+                self.parents[name] = process
+            process = self.parents[name]
+            process.stdin.write(f"({command}) <<'END'\n{json.dumps(data)}\nEND\n")
+            process.stdin.flush()
+            self.assertTrue(select.select([process.stdout], [], [], 8)[0])
+            return json.loads(process.stdout.readline())
+        env = self.env.copy()
+        if label in self.paths:
+            env["CLAUDE_CODE_MESSAGING_SOCKET"] = self.paths[label]
         p = sp.run(
-            command, shell=True, input=json.dumps(data), capture_output=True, timeout=12, **self.options
+            command,
+            shell=True,
+            input=json.dumps(data),
+            capture_output=True,
+            timeout=12,
+            cwd=self.repo,
+            env=env,
+            text=True,
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
 
     def start(self, reviewer, implementer, *, message=None, rounds=1, stdin=sp.DEVNULL):
-        for name in ["A1", "A2", "B1", "B2", "B3"]:
+        for name in self.labels:
             self.assertIn(name, self.hook(name, "SessionStart")["systemMessage"])
         proc = sp.Popen(
             [
@@ -233,13 +235,11 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         return message
 
     def claude(self, req, label="A2"):
-        delivery = self.deliveries.get(timeout=8)
-        self.assertEqual(delivery["target"], "pane-" + label)
-        text = delivery["text"]
-        prompt = text
-        if "\n" in text:
-            prompt = f'\n\n<pasted_content id="9be7">\n{text.rstrip()}\n</pasted_content id="9be7">\n'
-        self.assertEqual(self.hook(label, "UserPromptSubmit", req, prompt=prompt), {})
+        path, frame = self.deliveries.get(timeout=8)
+        self.assertEqual(path, self.paths[label])
+        text = frame["message"]["content"]
+        self.assertEqual(frame, {"type": "user", "message": {"role": "user", "content": text}})
+        self.assertEqual(self.hook(label, "UserPromptSubmit", req, prompt=text), {})
         return text
 
     def finish_link(self, proc):
@@ -282,9 +282,9 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         proc.terminate()
         out = proc.communicate(timeout=6)[0]
         self.assertNotIn("Private verdict", out)
-        self.assertEqual(out.count("Paused ·"), 2)
+        self.assertEqual(out.count("Forwarding paused ·"), 2)
 
-    def test_enter_in_relay_pane_pauses_without_interrupting_the_active_turn(self):
+    def test_enter_in_relay_terminal_pauses_without_interrupting_the_active_turn(self):
         keyboard, terminal = pty.openpty()
         self.addCleanup(os.close, keyboard)
         self.addCleanup(os.close, terminal)
@@ -310,7 +310,6 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
                 self.assertEqual(pickup(review, "plan"), "plan")
                 self.hook(review, "Stop", "plan", last_assistant_message="first task")
                 self.assertEqual(pickup(work, "build"), "first task")
-                self.panes[work]["agent_status"] = "working"
                 self.hook(review, "UserPromptSubmit", "earlier", prompt="side question")
                 self.hook(review, "Stop", "earlier", last_assistant_message="never send this")
                 self.hook(review, "UserPromptSubmit", "more", prompt="private clarification")
@@ -318,7 +317,6 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
                 os.write(keyboard, b"s\n")
                 self.assertEqual(pickup(work, "update"), "add a diagram")
                 self.hook(work, "Stop", "build", last_assistant_message="stale")
-                self.panes[work]["agent_status"] = "idle"
                 self.hook(work, "Stop", "update", last_assistant_message="done")
                 self.assertEqual(pickup(review, "check"), "done")
                 self.hook(review, "Stop", "check", last_assistant_message="RELAY_PAUSE")
@@ -412,8 +410,20 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
             self.assertNotIn("NEVER-FORWARD", " ".join(db.iterdump()))
             self.assertEqual(db.execute("SELECT count(*) FROM link").fetchone()[0], 0)
 
+    def test_unsaved_codex_chat_can_start_manually_on_the_same_link(self):
+        self.hook("B1", "SessionStart")
+        self.hook("A1", "SessionStart")
+        (self.repo / ".git/empty").touch()
+        proc, see = self.picker("B1", "A1", "--message", "private opening")
+        notice = see("Message not queued")
+        self.assertNotIn(b"private opening", notice)
+        self.assertEqual(self.linked(), 2)
+        self.hook("B1", "UserPromptSubmit", prompt="plan")
+        self.hook("B1", "Stop", last_assistant_message="assignment")
+        self.assertEqual(self.claude("work", "A1"), "assignment")
+        self.assertIsNone(proc.poll())
+
     def test_manual_start_in_codex_adds_no_prompt_or_tool_hooks(self):
-        self.screen = '──────\r\n❯\xa0\x1b[0m\x1b[2mTry "a suggestion"\x1b[0m\r\n\x1b[0m──────\r\n'
         proc = self.start("B3", "A2")
         for hooks in self.commands.values():
             self.assertNotIn("PreToolUse", hooks)
@@ -443,7 +453,7 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         proc, see = self.picker("--message", "Plan the feature")
         see("Configure this checkout?")
         see("Waiting for hooks", b"y\n")
-        for label in self.panes:
+        for label in self.labels:
             self.hook(label, "SessionStart")
         see("B3 ")
         see("Choose implementer", b"\x1b[A\r")
@@ -472,22 +482,92 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
             self.assertFalse((self.repo / file).exists())
         self.assertIn("terminal", self.relay(code=2))
 
-    def test_first_run_checks_herdr_before_writing_configuration(self):
+    def test_first_run_without_an_integration_and_late_hook_registration(self):
         self.relay("remove")
-        self.env["HERDR_SOCKET_PATH"] += ".absent"
+        del self.paths["A1"]
         proc, see = self.picker()
-        see("Check that Herdr is running")
-        self.assertEqual(proc.wait(timeout=5), 2)
-        self.assertFalse((self.home / "hooks.json").exists())
+        setup = see("Configure this checkout?")
+        waiting = see("q Cancel", b"y\n")
+        self.assertIn(b"local", setup)
+        self.assertIn(b"/hooks", waiting)
+        self.assertNotIn(b"Joined", waiting)
+        self.hook("B1", "UserPromptSubmit", prompt="hello")
+        see("working")
+        self.hook("B1", "Stop", last_assistant_message="hi")
+        see("ready")
+        self.hook("A1", "SessionStart")
+        see("no inbox")
+        see("\033[?1049l", b"q")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        out = self.relay("B1", "A1", "--message", "private", code=2)
+        self.assertIn("No Claude inbox", out)
+        self.assertNotIn("private", out)
+        self.assertFalse((self.repo / ".git/queued").exists())
+        self.assertEqual(self.linked(), 0)
 
-    def test_same_cli_picker_filters_working_and_foreign_panes(self):
-        self.panes["B1"]["cwd"] = "/"
-        self.panes["B2"]["agent_status"] = "working"
-        for label in self.panes:
+    def test_codex_pair_can_receive_messages_without_any_terminal_integration(self):
+        self.hook("B1", "SessionStart")
+        self.hook("B2", "SessionStart")
+        proc, see = self.picker("--reviewer", "B1", "--message", "plan")
+        see("B2 ")
+        see("Choose implementer", b"\r")
+        see("Connect these sessions?", b"\r")
+        see("Opening message", b"y")
+        self.assertEqual(self.codex("one", "B1"), "plan")
+        self.hook("B1", "Stop", "one", last_assistant_message="build")
+        self.assertEqual(self.codex("two", "B2"), "build")
+        self.hook("B2", "Stop", "two", last_assistant_message="report")
+        self.assertEqual(self.codex("three", "B1"), "report")
+        self.assertTrue(self.deliveries.empty())
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=5), 130)
+
+    def test_direct_delivery_refuses_ambiguous_codex_process(self):
+        for label in ("B1", "B2"):
+            self.hook(label, "SessionStart", parent="shared")
+        out = self.relay("B1", "B2", "--message", "private", code=2)
+        self.assertIn("--no-daemon", out)
+        self.assertFalse((self.repo / ".git/queued").exists())
+
+    def test_native_handoffs_stop_when_another_codex_thread_shares_the_process(self):
+        self.hook("A1", "SessionStart")
+        self.hook("B1", "SessionStart")
+        proc, see = self.picker("--reviewer", "codex", "--message", "plan")
+        see("B1 ")
+        see("Choose implementer", b"\r")
+        see("Connect these sessions?", b"\r")
+        see("Opening message", b"y")
+        self.assertEqual(self.codex("opening", "B1"), "plan")
+        self.hook("B1", "Stop", "opening", last_assistant_message="build")
+        self.assertEqual(self.claude("work", "A1"), "build")
+        self.hook("A1", "Stop", "work", last_assistant_message="report")
+        self.assertEqual(self.codex("review", "B1"), "report")
+        self.hook("B1", "Stop", "review", last_assistant_message="revise")
+        self.assertEqual(self.claude("revision", "A1"), "revise")
+        # A second thread on the same process invalidates direct delivery.
+        self.hook("B2", "SessionStart", parent="B1")
+        self.hook("A1", "Stop", "revision", last_assistant_message="private report")
+        self.wait_for_phase(proc, "held")
+        self.assertFalse((self.repo / ".git/queued").exists())
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=5), 130)
+
+    def test_picker_ignores_foreign_sessions_and_filters_busy_chats(self):
+        command = self.commands["claude"]["SessionStart"][-1]["hooks"][0]["command"]
+        sp.run(
+            command,
+            shell=True,
+            check=True,
+            capture_output=True,
+            input=json.dumps(dict(hook_event_name="SessionStart", session_id="foreign", cwd="/")),
+            **self.options,
+        )
+        for label in self.labels:
             self.hook(label, "SessionStart")
+        self.hook("B2", "UserPromptSubmit", prompt="busy")
         proc, see = self.picker("--reviewer", "claude")
         screen = see("q Cancel")
-        self.assertNotIn(b"B1 ", screen)
+        self.assertNotIn(b"A3 ", screen)
         self.assertIn(b"working", screen)
         self.assertIn(b"filtered", screen)
         see("Choose implementer", b"\x1b[B\r")
@@ -533,67 +613,231 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
                     self.fail(f"Expected a live link in {phase}")
                 time.sleep(0.05)
 
-    def test_switching_a_codex_thread_does_not_queue_a_stale_message(self):
-        proc = self.start("B3", "A2")
-        self.panes["B3"]["agent_session"]["value"] = "different-thread"
-        self.hook("A2", "UserPromptSubmit", prompt="start")
-        self.hook("A2", "Stop", last_assistant_message="private")
-        self.wait_for_phase(proc, "held")
-        proc.terminate()
-        out = proc.communicate(timeout=6)[0]
-        self.assertIn("unique Herdr pane for B3", out)
-        self.assertFalse((self.repo / ".git/queued").exists())
-        self.assertNotIn("private", out)
-
     def test_blocked_handoff_waits_for_explicit_retry_on_the_same_link(self):
         keyboard, terminal = pty.openpty()
         self.addCleanup(os.close, keyboard)
         self.addCleanup(os.close, terminal)
         proc = self.start("B3", "A2", rounds=None, stdin=terminal)
         self.hook("B3", "UserPromptSubmit", prompt="plan")
-        self.screen = "──────\n❯ draft\n──────\n"
+        path = Path(self.paths["A2"])
+        moved = path.with_suffix(".offline")
+        path.rename(moved)
         self.hook("B3", "Stop", last_assistant_message="assignment")
         self.wait_for_phase(proc, "held")
         self.assertTrue(self.deliveries.empty())
-        self.screen = "──────\n❯\n──────\n"
+        moved.rename(path)
         os.write(keyboard, b"s\n")
         self.assertEqual(self.claude("work"), "assignment")
         self.hook("A2", "Stop", "work", last_assistant_message="report")
         self.assertEqual(self.codex("review"), "report")
         self.assertTrue(self.deliveries.empty())
 
-    def test_shared_codex_daemon_misreporting_the_selected_id_on_another_pane(self):
-        for label in ("A1", "B1", "B2"):
+    def test_duplicate_inbox_is_not_a_delivery_address(self):
+        self.paths["A2"] = self.paths["A1"]
+        for label in ["A1", "A2", "B1"]:
             self.hook(label, "SessionStart")
-        self.panes["B1"]["agent_session"] = self.panes["B2"].pop("agent_session")
-        out = self.relay("A1", "B2", "--message", "private", code=2)
-        self.assertIn("--no-daemon", out)
+        out = self.relay("B1", "A1", "--message", "private", code=2)
+        self.assertIn("share", out)
+        self.assertNotIn("private", out)
         self.assertFalse((self.repo / ".git/queued").exists())
 
-    def test_missing_duplicate_busy_or_wrong_checkout_never_gets_a_message(self):
-        self.hook("A1", "SessionStart")
+    def test_inbox_owner_must_match_before_sending_to_either_chat(self):
+        # A stale path can refer to a different listener belonging to this user.
         self.hook("B1", "SessionStart")
-        original = self.panes["A1"]
-        self.panes["A2"]["agent_session"] = original["agent_session"]
-        for changes in [dict(), dict(agent_status="blocked"), dict(cwd="/"), dict(agent_session=None)]:
-            self.panes["A1"] = original | changes
-            out = self.relay("A1", "B1", "--message", "private", code=2)
-            self.assertNotIn("private", out)
-            self.assertNotIn("native-", out)
-            self.panes.pop("A2", None)
-        self.assertTrue(self.deliveries.empty())
+        with SessionRegistry(self.home, inbox=self.paths["A1"]) as registry:
+            registry.register(SessionKey("claude", "native-A1", self.parents["B1"].pid))
+        out = self.relay("B1", "A1", "--message", "private", code=2)
+        self.assertIn("different process", out)
+        self.assertNotIn(self.paths["A1"], out)
         self.assertFalse((self.repo / ".git/queued").exists())
+        self.assertTrue(self.deliveries.empty())
+        self.assertEqual(self.linked(), 0)
 
-    def test_draft_or_command_is_never_submitted_to_claude(self):
+    def test_clear_cannot_redirect_a_message_to_the_replacement_session(self):
+        proc = self.start("B3", "A2")
+        self.hook("B3", "UserPromptSubmit", prompt="plan")
+        self.hook("A2", "SessionEnd")
+        self.paths["A3"] = self.paths["A2"]
+        self.hook("A3", "SessionStart")
+        self.hook("B3", "Stop", last_assistant_message="private report")
+        out = proc.communicate(timeout=5)[0]
+        self.assertIn("closed or changed", out)
+        self.assertNotIn("private", out)
+        self.assertTrue(self.deliveries.empty())
+
+    def test_human_question_does_not_confirm_a_pending_reviewer_message(self):
+        proc = self.start("A2", "B3", message="plan")
+        self.wait_for_phase(proc, "sent")
+        self.hook("A2", "UserPromptSubmit", "q", prompt="plan ")
+        self.hook("A2", "Stop", "q", last_assistant_message="private answer")
+        self.wait_for_phase(proc, "sent")
+        self.assertFalse((self.repo / ".git/queued").exists())
+        self.assertEqual(self.claude("receipt"), "plan")
+        self.hook("A2", "Stop", "receipt", last_assistant_message="assignment")
+        self.assertEqual(self.codex("work"), "assignment")
+
+    def test_steering_in_claude_can_reuse_the_active_prompt_id(self):
+        keyboard, terminal = pty.openpty()
+        self.addCleanup(os.close, keyboard)
+        self.addCleanup(os.close, terminal)
+        proc = self.start("B3", "A2", stdin=terminal)
+        self.hook("A2", "UserPromptSubmit", "work", prompt="build")
+        self.hook("B3", "UserPromptSubmit", "q", prompt="question")
+        self.hook("B3", "Stop", "q", last_assistant_message="follow up")
+        os.write(keyboard, b"s\n")
+        self.assertEqual(self.claude("work"), "follow up")
+        self.hook("A2", "Stop", "work", last_assistant_message="combined report")
+        self.assertEqual(self.codex("review"), "combined report")
+        self.assertIsNone(proc.poll())
+
+    def test_existing_claude_registration_can_learn_its_inbox_on_the_next_prompt(self):
+        address = self.paths.pop("A1")
+        self.hook("A1", "SessionStart")
+        self.paths["A1"] = address
+        self.hook("A1", "UserPromptSubmit", prompt="regular question")
+        self.hook("A1", "Stop", last_assistant_message="local answer")
+        with SessionRegistry(self.home) as registry:
+            a = registry.sessions()["A1"]
+            self.assertEqual(a.inbox, address)
+            self.assertNotIn(address, repr(a))
+            self.assertEqual(a.state, "idle")
+
+    def test_claude_ack_requires_exact_hook_and_cancellation_does_not_resend(self):
         self.hook("A1", "SessionStart")
         self.hook("B1", "SessionStart")
-        for message in ["/morning", "  !ls", "answer\x1b[201~", "first\rsecond", "plain"]:
-            if message == "plain":
-                self.screen = "──────\n❯ private draft\x1b[2m suggestion\x1b[0m\n──────\n"
-            out = self.relay("A1", "B1", "--message", message, code=2)
-            self.assertNotIn("private", out)
-            self.assertIn("empty Claude prompt" if message == "plain" else "control character", out)
+        proc, see = self.picker("A1", "B1", "--message", "private")
+        awaiting = see("Awaiting receipt")
+        self.assertNotIn(b"Opening message", awaiting)
+        self.deliveries.get(timeout=4)
+        notice = see("When both chats are idle", b"\n")
+        self.assertIn(b"Forwarding paused", notice)
+        self.assertIn(b"Receipt unconfirmed", notice)
+        self.hook("A1", "UserPromptSubmit", prompt="private")
+        self.hook("A1", "Stop", last_assistant_message="late")
+        self.wait_for_phase(proc, "paused")
+        self.assertFalse((self.repo / ".git/queued").exists())
         self.assertTrue(self.deliveries.empty())
+        self.hook("B1", "UserPromptSubmit", "new", prompt="start")
+        text = "  Test\r\nOlá 力\n  "
+        self.hook("B1", "Stop", "new", last_assistant_message=text)
+        see("Awaiting receipt")
+        self.assertEqual(self.claude("fresh", "A1"), text)
+        see("B1 → A1")
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=5), 130)
+
+    def test_late_receipt_after_disconnect_cannot_start_the_next_link(self):
+        self.hook("A1", "SessionStart")
+        self.hook("B1", "SessionStart")
+        self.hook("B2", "SessionStart")
+        proc, see = self.picker("A1", "B1", "--message", "first review")
+        see("Awaiting receipt")
+        self.deliveries.get(timeout=4)
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=5), 130)
+        proc, see = self.picker("A1", "B2")
+        see("Type in either terminal")
+        self.hook("A1", "UserPromptSubmit", prompt="first review")
+        self.hook("A1", "Stop", last_assistant_message="private answer")
+        see("Late delivery kept local")
+        self.assertFalse((self.repo / ".git/queued").exists())
+        self.assertEqual(self.linked(), 2)
+
+    def test_oversized_inbox_message_stays_unsent(self):
+        proc = self.start("B3", "A2")
+        self.hook("B3", "UserPromptSubmit", prompt="plan")
+        # Use a local registry call to avoid hitting the shell's command size limit.
+        with SessionRegistry(self.home) as registry:
+            source = registry.sessions()["B3"]
+            registry.finish(
+                SessionKey(source.provider, source.native, source.pid), "r0", "x" * 1_000_000
+            )
+        self.wait_for_phase(proc, "held")
+        self.assertTrue(self.deliveries.empty())
+        self.assertEqual(self.linked(), 2)
+
+    def test_old_sender_and_updated_hooks_recognize_only_the_matching_paste(self):
+        self.hook("B1", "SessionStart")
+        self.hook("A1", "SessionStart")
+        report = "review " + "x" * 3089
+        wrapped = '<pasted_content id="abc12345">\n' + report + '\n</pasted_content id="abc12345">'
+        with SessionRegistry(self.home) as registry:
+            sessions = registry.sessions()
+            pair = Selection(sessions["A1"], sessions["B1"])
+            registry.attach(pair)
+            # The old sender records the message without claiming the native inbox.
+            for n in (1, 2):
+                with registry._db as db:
+                    db.execute(
+                        "UPDATE link SET phase='sent',target='A1',request=NULL,body=?", (report,)
+                    )
+                self.hook("A1", "UserPromptSubmit", str(n), prompt=wrapped)
+                self.hook("A1", "Stop", str(n), last_assistant_message="reply")
+                self.assertEqual(registry.reply(1), (pair.writer, "reply"))
+            with registry._db as db:
+                db.execute("UPDATE link SET phase='sent',target='A1',request=NULL,body=?", (report,))
+            self.hook("A1", "UserPromptSubmit", "3", prompt=wrapped.replace("review", "secret"))
+            self.hook("A1", "Stop", "3", last_assistant_message="private answer")
+            log = self.relay("log")
+            self.assertEqual(log.count("Receipt matched · legacy paste"), 2)
+            self.assertIn("wrapped paste · expected 3096 chars", log)
+            self.assertIn("Forwarding paused", log)
+            for sensitive in (
+                report,
+                "secret",
+                "private answer",
+                self.paths["A1"],
+                "native-",
+                "abc12345",
+            ):
+                self.assertNotIn(sensitive, log)
+
+    def test_native_delivery_never_accepts_a_manual_paste_in_place_of_the_receipt(self):
+        proc = self.start("B3", "A2")
+        self.hook("B3", "UserPromptSubmit", prompt="plan")
+        self.hook("B3", "Stop", last_assistant_message="assignment")
+        self.deliveries.get(timeout=4)
+        self.hook(
+            "A2",
+            "UserPromptSubmit",
+            prompt='<pasted_content id="12">\nassignment\n</pasted_content id="12">',
+        )
+        self.wait_for_phase(proc, "paused")
+        log = self.relay("log")
+        self.assertIn("Dispatch · Claude inbox", log)
+        self.assertNotIn("Receipt matched", log)
+        self.assertNotIn("assignment", log)
+
+    def test_log_is_read_only_without_setup_and_excludes_private_turns(self):
+        self.relay("remove")
+        (self.home / "sessions.sqlite3").unlink()
+        self.assertIn("No Relay events", self.relay("log"))
+        self.assertFalse((self.home / "sessions.sqlite3").exists())
+        self.assertFalse((self.home / "hooks.json").exists())
+        self.install()
+        proc = self.start("B3", "A2")
+        self.hook("A2", "UserPromptSubmit", prompt="build")
+        before = self.relay("log")
+        self.hook("B3", "UserPromptSubmit", prompt="private prompt")
+        self.hook("B3", "Stop", last_assistant_message="private reply")
+        self.assertEqual(self.relay("log"), before)
+        self.hook("A2", "Stop", last_assistant_message="private report")
+        self.assertEqual(self.codex("check"), "private report")
+        log = self.relay("log")
+        self.assertIn("reviewer B3 · implementer A2", log)
+        self.assertIn("Dispatch · Codex queue", log)
+        self.assertIn("B3 · Receipt matched", log)
+        self.assertNotIn("private", log)
+        self.assertIsNone(proc.poll())
+
+    def test_peer_text_is_sent_as_one_message_without_terminal_interpretation(self):
+        text = '/example\n!command\n<pasted_content id="12">\nraw text\n</pasted_content id="12">'
+        proc = self.start("A2", "B3", message=text)
+        self.assertEqual(self.claude("opening"), text)
+        self.hook("A2", "Stop", "opening", last_assistant_message="work")
+        self.assertEqual(self.codex("work"), "work")
+        self.assertEqual(self.linked(), 2)
+        self.assertIsNone(proc.poll())
 
     def test_disconnect_leaves_no_link_or_late_delivery(self):
         proc = self.start("B3", "A2")
@@ -615,7 +859,10 @@ print(json.dumps(dict(id=request["id"], result=dict(queuedSubmission=params))), 
         self.assertIn("B1", self.hook("B1", "SessionStart")["systemMessage"])
 
     def test_queue_error_pauses_without_printing_the_private_reply(self):
-        proc = self.start("B3", "A2")
+        self.hook("A1", "SessionStart")
+        self.hook("B1", "SessionStart")
+        proc, see = self.picker("B1", "A1")
+        see("Type in either terminal")
         (self.repo.parent / "codex").write_text(
             """#!/usr/bin/env python3
 import json,sys
@@ -626,15 +873,13 @@ for line in sys.stdin:
         break
 """
         )
-        self.hook("A2", "UserPromptSubmit", prompt="start")
-        self.hook("A2", "Stop", last_assistant_message="private reply")
-        self.wait_for_phase(proc, "paused")
+        self.hook("A1", "UserPromptSubmit", prompt="start")
+        self.hook("A1", "Stop", last_assistant_message="private reply")
+        out = see("could not queue")
+        self.assertNotIn(b"private reply", out)
         self.assertEqual(self.linked(), 2)
         proc.terminate()
-        out = proc.communicate(timeout=8)[0]
-        self.assertIn("could not queue", out)
-        self.assertNotIn("private reply", out)
-        self.assertNotIn("native-", out)
+        self.assertEqual(proc.wait(timeout=5), 130)
         self.assertEqual(self.linked(), 0)
 
     def test_removal_restores_ignored_local_config_and_excludes(self):

@@ -3,10 +3,10 @@
 ## Pairing and delivery
 
 Run `relay` in a trusted Git checkout. Ask before installing local hooks.
-Show only this checkout’s Herdr panes. Require two distinct idle chats and
-two explicit selections, reviewer first and implementer second. Confirm with
-**y**. After setup, `relay B1 A2` connects directly with B1 reviewing A2.
-Use `--reviewer` only to filter the picker.
+Show only this checkout’s live, hook-registered chats. Require two distinct
+idle chats with verified delivery. Select reviewer first and implementer
+second. Confirm with **y**. After setup, `relay B1 A2` connects directly with
+B1 reviewing A2. Use `--reviewer` only to filter the picker.
 
 Send `--message` to the reviewer. Otherwise either chat can start. Preserve
 tools and permissions. Forward final replies verbatim without adding instructions.
@@ -22,18 +22,23 @@ A final standalone `RELAY_PAUSE` keeps the reply local and the pair linked.
 - In `relay/providers/`, `hooks.py` observes native events and `registry.py`
   matches session and request IDs in SQLite. Ignore stale replies. Never
   infer completion from silence or terminal text.
-- `linked.py` coordinates delivery. Verify the pane through `herdr.py` before
-  using the Codex queue or Claude prompt. Pause on uncertain delivery without
-  retrying or disconnecting. Keep private content and provider IDs out of logs.
+- `linked.py` coordinates handoffs. `delivery.py` validates both destinations.
+  Use the native queue in `codex.py` and the local peer inbox in `claude.py`.
+  Never send keystrokes, change inbound policy or use a session token.
+- Match Claude’s socket owner and peer PID to the registered session. Only
+  the matching `UserPromptSubmit` confirms receipt. Pause uncertain deliveries
+  without resending. Keep private content, socket paths and provider IDs out
+  of `relay log`. Never log private exchanges in `diagnostics.py`.
 
 ## Development and testing
 
-Check Git status and recent commits. Preserve unrelated edits. Use the Python
+Check status and recent commits. Preserve unrelated edits. Use the Python
 3.11+ standard library, four spaces, `snake_case` functions and `PascalCase`
 classes. Test turn handling in `tests/test_registry.py` and terminal behavior
-in `tests/test_link.py`. Simulate both mixed and same-CLI pairs offline.
+in `tests/test_link.py`. Simulate mixed and same-CLI pairs offline. Exercise
+late hooks, changed identities and unconfirmed delivery with local sockets.
 
-Run the full suite before committing. Ruff is optional.
+Run the suite before committing. Ruff is optional.
 
 ```sh
 python3 -B -m unittest discover -s tests

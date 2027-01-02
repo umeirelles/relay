@@ -113,8 +113,6 @@ def configure(home, action):
                 exclude.write_bytes(prior)
         raise
     if action == "install":
-        say(
-            "Hooks installed. Start or resume two chats in Herdr at the checkout root and review any trust prompts."
-        )
+        say("Hooks installed. Review any trust prompts in your chats.")
     else:
         say("Hooks removed. Restart open sessions to unload their configuration.")

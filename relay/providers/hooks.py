@@ -9,17 +9,20 @@ from pathlib import Path
 from .registry import SessionKey, SessionRegistry
 
 
-def claude_prompt(prompt: str) -> tuple[str, str | None]:
-    """Return pasted text or the task ID of a native Claude notification."""
-    paste = re.fullmatch(
+def pasted_text(prompt: str) -> str | None:
+    """An older sender can still be running when the hook is upgraded."""
+    match = re.fullmatch(
         r'\s*<pasted_content id="([\da-f]+)">\n(.*)\n</pasted_content id="\1">\s*', prompt, re.S
     )
-    if paste:
-        return paste[2], None
+    return match[2] if match else None
+
+
+def notification_id(prompt: str) -> str | None:
+    """Identify native task notifications without changing the received text."""
     text = prompt.lstrip()
     if text.startswith("<task-notification>"):
         task = re.match(r"<task-notification>\s*<task-id>([^<\s]+)</task-id>", text)
-        return prompt, task[1] if task else ""
+        return task[1] if task else ""
     # A delegated agent can return its report before the matching task notification.
     if text.startswith(("Another Claude session sent a message:", "<agent-message ")):
         agent = re.match(
@@ -27,8 +30,8 @@ def claude_prompt(prompt: str) -> tuple[str, str | None]:
             r'<agent-message from="([^"\s]+)">\s*\[Subagent hand-back\]',
             text,
         )
-        return prompt, agent[1] if agent else ""
-    return prompt, None
+        return agent[1] if agent else ""
+    return None
 
 
 def event(registry: SessionRegistry, key: SessionKey, data: dict):
@@ -39,10 +42,12 @@ def event(registry: SessionRegistry, key: SessionKey, data: dict):
         label = registry.register(key, compact=data.get("source") == "compact")
     elif name == "UserPromptSubmit":
         prompt = data.get("prompt", "")
-        notification = None
         if key.provider == "claude":
-            prompt, notification = claude_prompt(prompt)
-        label = registry.submit(key, request, prompt, notification=notification)
+            label = registry.submit(
+                key, request, prompt, notification=notification_id(prompt), pasted=pasted_text(prompt)
+            )
+        else:
+            label = registry.submit(key, request, prompt)
     elif name == "Stop" and request:
         # A successful turn may have no text. Keep None reserved for failed
         # or interrupted turns in the registry.
@@ -80,6 +85,7 @@ def hook(home, root, provider):
         print("{}")
         return 0
     key = SessionKey(provider, data["session_id"], os.getppid())
-    with SessionRegistry(home) as registry:
+    inbox = os.environ.get("CLAUDE_CODE_MESSAGING_SOCKET") if provider == "claude" else None
+    with SessionRegistry(home, inbox=inbox) as registry:
         print(json.dumps(event(registry, key, data)))
     return 0

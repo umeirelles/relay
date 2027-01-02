@@ -40,6 +40,13 @@ async def queue_message(thread: str, message: str, timeout: float):
             async for line in process.stdout:
                 response = json.loads(line)
                 if "error" in response:
+                    error = response["error"]
+                    if (
+                        response.get("id") == 2
+                        and isinstance(error, dict)
+                        and "no rollout found for thread id" in str(error.get("message"))
+                    ):
+                        raise Stop("Codex has no saved thread. Message not queued. Start in Codex.")
                     break
                 if response.get("id") == 2:
                     queued = response.get("result", {}).get("queuedSubmission", {})

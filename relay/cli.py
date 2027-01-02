@@ -25,14 +25,14 @@ def positive(value):
 def parse():
     parser = argparse.ArgumentParser(
         prog="relay",
-        usage="relay [options] [REVIEWER IMPLEMENTER]\n       relay [--repo REPO] remove",
-        description="Connect two Herdr chats in this checkout. Pick the reviewer first, then the implementer.",
+        usage="relay [options] [REVIEWER IMPLEMENTER]\n       relay [--repo REPO] {log,remove}",
+        description="Connect two chats in this checkout. Pick the reviewer first, then the implementer.",
     )
     parser.add_argument(
         "ids",
         nargs="*",
         metavar="ID",
-        help="two ordered IDs (e.g. B1 A2), or remove to uninstall local hooks",
+        help="two ordered IDs (e.g. B1 A2), log for delivery history, or remove for local hooks",
     )
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Git checkout or a subdirectory")
     parser.add_argument("--version", action="version", version=f"Relay {__version__} preview")
@@ -47,9 +47,9 @@ def parse():
         "--timeout", type=positive, help="seconds to wait for each reply (default unlimited)"
     )
     args = parser.parse_args()
-    if args.ids == ["remove"]:
+    if args.ids in (["log"], ["remove"]):
         if any(x is not None for x in (args.reviewer, args.message, args.rounds, args.timeout)):
-            parser.error("remove takes no link options")
+            parser.error(f"{args.ids[0]} takes no link options")
     elif args.ids:
         if len(args.ids) != 2 or not all(re.fullmatch("[ABab][1-9][0-9]*", s) for s in args.ids):
             parser.error("run relay to pick two sessions or specify REVIEWER IMPLEMENTER")
@@ -69,13 +69,17 @@ def main():
         return hook(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
 
     args = parse()
+    from .diagnostics import history
     from .hook_config import configure
     from .link import choose, pick
-    from .providers.herdr import Herdr
     from .providers.linked import LinkedPair
 
     gitdir = checkout(args.repo)
     home = gitdir / "relay-05"
+    if args.ids == ["log"]:
+        for line in history(home) or ["No Relay events in this checkout."]:
+            say(line)
+        return 0
     with locked(gitdir):
         if args.ids == ["remove"]:
             configure(home, "remove")
@@ -84,8 +88,7 @@ def main():
         if not (home / "hooks.json").is_file():
             if not sys.stdin.isatty() or not sys.stdout.isatty():
                 raise Stop("Run relay in a terminal to set up this checkout first.")
-            _, panes = Herdr().discover({})
-            say(f"Relay · {Path.cwd()} · {panes.total()} agent panes in this checkout")
+            say(f"Relay · {Path.cwd()}")
             say("Relay needs local Claude Code and Codex hooks to detect sessions and final replies.")
             say("Use relay remove to restore the previous settings.")
             if input("Configure this checkout? [y/N] ").strip().lower() not in ("y", "yes"):

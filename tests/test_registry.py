@@ -4,11 +4,9 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-from relay import Stop
+from relay import Stop, diagnostics
 from relay.link import Picker, choose
-from relay.providers.herdr import Herdr
 from relay.providers.hooks import event
 from relay.providers.linked import LinkedPair
 from relay.providers.registry import Selection, SessionKey, SessionRegistry
@@ -31,6 +29,17 @@ class SelectionTests(unittest.TestCase):
             ),
         )
 
+    def test_diagnostics_are_bounded_and_follow_transaction_rollback(self):
+        db = self.registry._db
+        with db:
+            for i in range(205):
+                diagnostics.record(db, f"event {i}")
+        with self.assertRaises(ValueError), db:
+            diagnostics.record(db, "rolled back")
+            raise ValueError()
+        events = [r[0] for r in db.execute("SELECT event FROM diagnostics ORDER BY id")]
+        self.assertEqual(events, [f"event {i}" for i in range(5, 205)])
+
     def test_exact_selection_and_invalid_sets(self):
         for names in (["A1"], ["B1", "A1", "A2"], [], ["B1", "B1"], ["A9", "B2"]):
             with self.subTest(names=names), self.assertRaises(Stop):
@@ -51,9 +60,9 @@ class SelectionTests(unittest.TestCase):
             self.assertIsNone(menu.press("y"))
             self.assertIsNone(menu.press("enter"))
             self.assertEqual(menu.press("y"), choose(sessions, [review, work]))
-            self.assertNotIn("private-", menu.render(sessions, states, {}))
+            self.assertNotIn("private-", menu.render(sessions, states))
 
-    def test_picker_rechecks_both_choices_as_panes_change(self):
+    def test_picker_rechecks_both_choices_as_chats_change(self):
         sessions = self.registry.sessions()
         menu = Picker(None)
         states = dict(A1="working", A2="ready", B2="ready", B3="blocked")
@@ -133,29 +142,6 @@ class SelectionTests(unittest.TestCase):
                     self.assertEqual(self.registry.reply(1), (pair.reviewer, "correction"))
                     self.registry.detach()
 
-    @patch("relay.providers.herdr.time.sleep")
-    def test_handoff_rechecks_identity_while_herdr_catches_up_with_stop(self, sleep):
-        sessions = self.registry.sessions()
-        member = sessions["A1"]
-        herdr = Herdr()
-        agent = dict(
-            agent="claude",
-            agent_session=dict(kind="id", value=member.native),
-            cwd=os.getcwd(),
-            pane_id="test-pane",
-            agent_status="working",
-        )
-        busy = dict(agents=[agent])
-        ready = dict(agents=[agent | {"agent_status": "idle"}])
-        switched = dict(agents=[agent | {"agent_session": dict(kind="id", value="other")}])
-        with patch.object(herdr, "_call", side_effect=[busy, ready]):
-            self.assertEqual(herdr.pane(member, sessions, handoff=True), "test-pane")
-        sleep.assert_called_once()
-        with patch.object(herdr, "_call", side_effect=[busy, switched]), self.assertRaises(Stop):
-            herdr.pane(member, sessions, handoff=True)
-        with patch.object(herdr, "_call", return_value=busy), self.assertRaises(Stop):
-            herdr.pane(member, sessions)
-
     def test_follow_up_while_codex_queue_is_pending_does_not_claim_the_queued_turn(self):
         pair = choose(self.registry.sessions(), ["B1", "A1"])
         self.registry.attach(pair, native_prompt=False)
@@ -168,29 +154,15 @@ class SelectionTests(unittest.TestCase):
         self.send("B1", "Stop", "queued", last_assistant_message="second")
         self.assertEqual(self.registry.reply(1), (pair.reviewer, "second"))
 
-    def test_send_now_preserves_drafts_and_keeps_a_blocked_reply_private(self):
+    def test_send_now_without_an_inbox_keeps_a_blocked_reply_private(self):
         pair = choose(self.registry.sessions(), ["B1", "A1"])
         link = LinkedPair(self.registry, pair, None)
         self.registry.attach(pair)
         self.send("A1", "UserPromptSubmit", "work", prompt="build")
         self.send("B1", "UserPromptSubmit", "review", prompt="new note")
         self.send("B1", "Stop", "review", last_assistant_message="new guidance")
-        agent = dict(
-            agent="claude",
-            agent_session=dict(kind="id", value=pair.writer.native),
-            cwd=os.getcwd(),
-            pane_id="test-pane",
-            agent_status="blocked",
-        )
-        calls = [
-            dict(agents=[agent]),
-            dict(agents=[agent | {"agent_status": "working"}]),
-            dict(read=dict(text="──────\n❯ personal draft\n──────\n")),
-        ]
         log = []
-        with patch.object(link.herdr, "_call", side_effect=calls):
-            self.assertFalse(link._send_now(log.append))
-            self.assertFalse(link._send_now(log.append))
+        self.assertFalse(link._send_now(log.append))
         self.assertEqual(self.registry.latest_guidance(), "new guidance")
         self.send("A1", "Stop", "work", last_assistant_message="finished")
         self.assertFalse(self.registry.dispatch(pair.writer, "new guidance", now=True))
@@ -252,11 +224,13 @@ class SelectionTests(unittest.TestCase):
     def test_unexpected_prompt_stays_local_and_the_pair_can_resume(self):
         sessions = self.registry.sessions()
         pair = Selection(sessions["B2"], sessions["A1"])
-        self.registry.attach(pair, native_prompt=False)
-        self.registry.dispatch(pair.reviewer, "private")
-        self.assertEqual(self.send("A1", "UserPromptSubmit", prompt="unrelated"), {})
+        self.registry.attach(pair)
+        self.send("A1", "UserPromptSubmit", prompt="plan")
+        self.send("A1", "Stop", last_assistant_message="private")
+        self.registry.dispatch(pair.writer, "private")
+        self.assertEqual(self.send("B2", "UserPromptSubmit", prompt="unrelated"), {})
         self.assert_link_held()
-        self.send("A1", "Stop", last_assistant_message="private response")
+        self.send("B2", "Stop", last_assistant_message="private response")
         self.assert_link_held()
         self.send("B2", "UserPromptSubmit", "new", prompt="continue")
         self.send("B2", "Stop", "new", last_assistant_message="new report")

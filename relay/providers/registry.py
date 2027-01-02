@@ -3,18 +3,21 @@
 import os
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from relay import Stop
+from relay import Stop, diagnostics
 
 # One handoff at a time. A reviewer can also answer the user while the writer works.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     label TEXT PRIMARY KEY, provider TEXT, native TEXT, pid INTEGER, started REAL,
     busy TEXT, UNIQUE(provider, native)
+);
+CREATE TABLE IF NOT EXISTS inboxes (
+    label TEXT PRIMARY KEY, started REAL, path TEXT, confirmed INTEGER DEFAULT 0, ignored TEXT
 );
 CREATE TABLE IF NOT EXISTS link (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner INTEGER,
@@ -67,6 +70,7 @@ class TerminalSession:
     pid: int
     started: float
     state: SessionState
+    inbox: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,10 +103,11 @@ class Selection:
 class SessionRegistry:
     """Keep the existing SQLite layout private. Each state change is one transaction."""
 
-    def __init__(self, home: Path):
+    def __init__(self, home: Path, *, inbox: str | None = None):
+        self._inbox = inbox
         self._db = sqlite3.connect(home / "sessions.sqlite3", timeout=4)
         self._db.row_factory = sqlite3.Row
-        self._db.executescript(SCHEMA)
+        self._db.executescript(SCHEMA + diagnostics.SCHEMA)
         self._attached: Selection | None = None
 
     def __enter__(self):
@@ -120,11 +125,16 @@ class SessionRegistry:
         with self._db as db:
             db.execute("DELETE FROM link")
             db.execute("DELETE FROM sessions")
+            db.execute("DELETE FROM inboxes")
+            db.execute("DELETE FROM diagnostics")
 
     def sessions(self) -> dict[str, TerminalSession]:
         link = self._db.execute("SELECT owner,writer,reviewer FROM link").fetchone()
         linked = (link["writer"], link["reviewer"]) if link and alive(link["owner"]) else ()
-        rows = self._db.execute("SELECT * FROM sessions WHERE busy IS NOT NULL ORDER BY started")
+        rows = self._db.execute(
+            """SELECT sessions.*,path FROM sessions LEFT JOIN inboxes USING(label,started)
+               WHERE busy IS NOT NULL ORDER BY started"""
+        )
         result = {}
         for row in rows:
             if alive(row["pid"]):
@@ -133,7 +143,13 @@ class SessionRegistry:
                     "linked" if label in linked else "working" if row["busy"] else "idle"
                 )
                 result[label] = TerminalSession(
-                    label, row["provider"], row["native"], row["pid"], row["started"], state
+                    label,
+                    row["provider"],
+                    row["native"],
+                    row["pid"],
+                    row["started"],
+                    state,
+                    row["path"],
                 )
         return result
 
@@ -156,11 +172,17 @@ class SessionRegistry:
                     "waiting" if native_prompt else "opening",
                 ),
             )
+            diagnostics.record(
+                db,
+                f"Linked · reviewer {selection.reviewer.label} · implementer {selection.writer.label}",
+            )
         self._attached = selection
 
     def detach(self):
+        self.cancel_unconfirmed()
         with self._db as db:
-            db.execute("DELETE FROM link WHERE owner=?", (os.getpid(),))
+            if db.execute("DELETE FROM link WHERE owner=?", (os.getpid(),)).rowcount:
+                diagnostics.record(db, "Disconnected")
         self._attached = None
 
     def pause(self, sender: TerminalSession, reply: str | None) -> bool:
@@ -172,6 +194,7 @@ class SessionRegistry:
             )
             if changed.rowcount:
                 db.execute("DELETE FROM pending")
+                diagnostics.record(db, f"{sender.label} · Forwarding paused · reply kept local")
             return bool(changed.rowcount)
 
     def latest_guidance(self) -> str | None:
@@ -184,16 +207,29 @@ class SessionRegistry:
         ).fetchone()
         return row["body"] if row else None
 
+    def _dispatching(self, member: TerminalSession, now: bool):
+        # NULL marks an outstanding native delivery. A 0.5 sender never sets it.
+        route = "Codex queue"
+        if member.provider == "claude":
+            self._db.execute("UPDATE inboxes SET confirmed=NULL WHERE label=?", (member.label,))
+            route = "Claude inbox"
+        kind = "Send now" if now else "Dispatch"
+        diagnostics.record(self._db, f"{member.label} · {kind} · {route}")
+
     def dispatch(self, member: TerminalSession, message: str, *, now=False) -> bool:
         if not self._attached or member not in self._attached.members:
             raise Stop("Cannot dispatch to an unselected session.")
         with self._db as db:
+            db.execute("BEGIN IMMEDIATE")
+            # /clear can reuse both the process and its socket for another chat.
+            if self.sessions().get(member.label) != replace(member, state="linked"):
+                raise Stop(f"{member.label} changed before delivery.")
             if now:
                 # The implementer may finish while we check the destination.
                 # Claim only the same private reply, and only on explicit send.
-                db.execute("BEGIN IMMEDIATE")
                 if member != self._attached.writer or self.latest_guidance() != message:
                     return False
+                self._dispatching(member, now)
                 db.execute("DELETE FROM pending WHERE sender=?", (self._attached.reviewer.label,))
                 db.execute(
                     "UPDATE link SET phase='steering',target=writer,request=NULL,body=?",
@@ -209,6 +245,7 @@ class SessionRegistry:
                 dict(label=member.label, body=message, owner=os.getpid()),
             )
             if changed.rowcount:
+                self._dispatching(member, now)
                 return True
             # A new instruction may have reached the reviewer since reply().
             if db.execute(
@@ -255,44 +292,85 @@ class SessionRegistry:
         raise Stop("Timed out waiting for a session hook. Disconnected without retrying.")
 
     def _suspend(self, label, reason):
+        # A peer message may still arrive after the link pauses or disconnects.
+        row = self._db.execute(
+            """SELECT target,body FROM link WHERE phase IN ('sent','steering')
+               AND ? IN (writer,reviewer)""",
+            (label,),
+        ).fetchone()
+        if row:
+            self._db.execute(
+                "UPDATE inboxes SET ignored=? WHERE label=?", (reference(row["body"]), row["target"])
+            )
         # Keep the two identities. Unmatched input and its eventual reply stay local.
-        self._db.execute(
+        changed = self._db.execute(
             """UPDATE link SET phase='paused',target=NULL,request=NULL,body=?
                WHERE ? IN (writer,reviewer) AND phase!='stopped'""",
             (f"{label} · {reason}", label),
         )
+        if changed.rowcount:
+            diagnostics.record(self._db, f"{label} · Forwarding paused · {reason}")
 
-    def delivery_failed(self, member, message, *, submitted):
+    def hold_unsent(self, member: TerminalSession, message: str) -> bool:
         """Only a reply known to be unsent can be retried."""
         with self._db as db:
-            if submitted:
-                db.execute(
-                    """UPDATE link SET phase='paused',body='Check delivery in the receiving pane.',
-                       target=NULL,request=NULL WHERE owner=? AND phase IN ('sent','steering')
-                       AND target=? AND body=?""",
-                    (os.getpid(), member.label, message),
-                )
-            else:
-                db.execute(
-                    """UPDATE link SET phase='held' WHERE owner=? AND phase='done'
-                       AND target!=? AND body=?""",
-                    (os.getpid(), member.label, message),
-                )
+            changed = db.execute(
+                """UPDATE link SET phase='held' WHERE owner=? AND phase='done'
+                   AND target!=? AND body=?""",
+                (os.getpid(), member.label, message),
+            )
+            if changed.rowcount:
+                diagnostics.record(db, f"{member.label} · Reply held before delivery")
+            return bool(changed.rowcount)
+
+    def confirmed(self, member: TerminalSession) -> bool:
+        return bool(
+            self._db.execute(
+                "SELECT 1 FROM inboxes WHERE label=? AND started=? AND confirmed=1",
+                (member.label, member.started),
+            ).fetchone()
+        )
+
+    def cancel_unconfirmed(self, reason="Receipt unconfirmed. Check the receiving chat") -> bool:
+        """Cancel forwarding only. Claude may still deliver the original message later."""
+        with self._db as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT target FROM link WHERE owner=? AND phase IN ('sent','steering')",
+                (os.getpid(),),
+            ).fetchone()
+            if not row:
+                return False
+            self._suspend(row["target"], reason)
+            return True
 
     def retry_held(self):
         with self._db as db:
-            db.execute("UPDATE link SET phase='done' WHERE owner=? AND phase='held'", (os.getpid(),))
+            if db.execute(
+                "UPDATE link SET phase='done' WHERE owner=? AND phase='held'", (os.getpid(),)
+            ).rowcount:
+                diagnostics.record(db, "Retry requested")
 
     def discard_held(self):
         with self._db as db:
-            db.execute(
+            if db.execute(
                 """UPDATE link SET phase='waiting',target=NULL,request=NULL,body=NULL
                    WHERE owner=? AND phase='held'""",
                 (os.getpid(),),
-            )
+            ).rowcount:
+                diagnostics.record(db, "Unsent reply discarded")
 
     def _busy(self, label, request):
         self._db.execute("UPDATE sessions SET busy=? WHERE label=?", (reference(request) or "?", label))
+
+    def _record_inbox(self, label: str):
+        # Keep the sessions table compatible with hooks from earlier checkouts.
+        if self._inbox:
+            self._db.execute(
+                """INSERT OR REPLACE INTO inboxes(label,started,path)
+                   SELECT label,started,? FROM sessions WHERE label=? AND provider='claude'""",
+                (self._inbox, label),
+            )
 
     def _register(self, key: SessionKey) -> str:
         count = self._db.execute(
@@ -300,21 +378,30 @@ class SessionRegistry:
         ).fetchone()[0]
         label = PREFIX[key.provider] + str(count + 1)
         self._db.execute("INSERT INTO sessions VALUES(?,?,?,?,?,'')", (label, *key, time.time()))
+        self._record_inbox(label)
         return label
 
     def register(self, key: SessionKey, compact=False) -> str:
         with self._db as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT label,pid FROM sessions WHERE provider=? AND native=?", key[:2]
+                """SELECT label,pid,path FROM sessions LEFT JOIN inboxes USING(label,started)
+                   WHERE provider=? AND native=?""",
+                key[:2],
             ).fetchone()
             if not row:
                 return self._register(key)
             label = row["label"]
             # Repeated start hooks for the same linked process do not end its turn.
-            if row["pid"] == key.pid and (
-                compact
-                or db.execute("SELECT 1 FROM link WHERE ? IN (writer,reviewer)", (label,)).fetchone()
+            if (
+                row["pid"] == key.pid
+                and row["path"] == self._inbox
+                and (
+                    compact
+                    or db.execute(
+                        "SELECT 1 FROM link WHERE ? IN (writer,reviewer)", (label,)
+                    ).fetchone()
+                )
             ):
                 return label
             db.execute("UPDATE link SET phase='stopped' WHERE ? IN (writer,reviewer)", (label,))
@@ -322,16 +409,25 @@ class SessionRegistry:
                 "UPDATE sessions SET pid=?,busy='',started=? WHERE label=?",
                 (key.pid, time.time(), label),
             )
+            self._record_inbox(label)
             return label
 
     def submit(
-        self, key: SessionKey, request: str | None, prompt: str, *, notification: str | None = None
+        self,
+        key: SessionKey,
+        request: str | None,
+        prompt: str,
+        *,
+        notification: str | None = None,
+        pasted: str | None = None,
     ) -> str | None:
         """Match a prompt without steering it. Return a label only on late registration."""
         with self._db as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT label,pid,busy FROM sessions WHERE provider=? AND native=?", key[:2]
+                """SELECT label,pid,busy,path,ignored,confirmed FROM sessions LEFT JOIN inboxes USING(label,started)
+                   WHERE provider=? AND native=?""",
+                key[:2],
             ).fetchone()
             if not row and request and notification is None:
                 label = self._register(key)
@@ -339,10 +435,37 @@ class SessionRegistry:
                 return label
             if not row or row["busy"] is None or row["pid"] != key.pid:
                 return None
-            # A task that finishes mid-turn reuses Claude's current prompt ID.
-            if notification is not None and row["busy"] == reference(request):
-                return None
             label = row["label"]
+            if row["path"] != self._inbox:
+                # An older registration may be learning its first address. Never
+                # redirect an active link from one known address to another.
+                if row["path"]:
+                    db.execute("UPDATE link SET phase='stopped' WHERE ? IN (writer,reviewer)", (label,))
+                    db.execute("DELETE FROM inboxes WHERE label=?", (label,))
+                self._record_inbox(label)
+            link = db.execute("SELECT * FROM link WHERE ? IN (writer,reviewer)", (label,)).fetchone()
+            in_flight = bool(link and link["phase"] in ("sent", "steering"))
+            addressed = in_flight and link["target"] == label
+            expected = addressed and link["body"] == prompt
+            # Keep native receipts byte-for-byte exact. Older links typed into
+            # Claude's composer, which wrapped pastes and normalized line ends.
+            legacy = (
+                addressed
+                and key.provider == "claude"
+                and (not row["path"] or row["confirmed"] is not None)
+            )
+            if legacy and not expected:
+                text = pasted if pasted is not None else prompt
+                expected = text.rstrip() == link["body"].replace("\r\n", "\n").rstrip()
+            if row["ignored"] and row["ignored"] == reference(prompt) and not expected:
+                db.execute("UPDATE inboxes SET ignored=NULL WHERE label=?", (label,))
+                self._busy(label, request)
+                self._suspend(label, "Late delivery kept local")
+                return None
+            # A native notification can reuse the ongoing prompt ID. A real inbox
+            # message can too, including while the implementer is using a tool.
+            if not expected and notification is not None and row["busy"] == reference(request):
+                return None
             self._busy(label, request)
             # After a Stop with jobs still running, Claude starts a fresh prompt.
             # Only a job named by that Stop can continue the same handoff.
@@ -357,7 +480,6 @@ class SessionRegistry:
                         "UPDATE link SET request=? WHERE phase='running' AND target=?", (request, label)
                     )
                     return None
-            link = db.execute("SELECT * FROM link WHERE ? IN (writer,reviewer)", (label,)).fetchone()
             if not link or not alive(link["owner"]):
                 return None
             manual = bool(request and notification is None and prompt.strip())
@@ -378,14 +500,6 @@ class SessionRegistry:
                 db.execute("DELETE FROM pending")
             first = manual and phase in ("waiting", "paused")
             follow_up = manual and label == link["reviewer"]
-            expected = False
-            in_flight = phase in ("sent", "steering")
-            if in_flight and label == link["target"]:
-                body = link["body"]
-                # Claude's composer drops trailing spaces and normalizes pasted line endings.
-                expected = prompt == body or (
-                    key.provider == "claude" and prompt.rstrip() == body.replace("\r\n", "\n").rstrip()
-                )
             if follow_up and not expected and link["target"] == link["writer"]:
                 # Owner questions never take the implementer's turn. Hold a completed
                 # report if the reviewer began typing just before its dispatch.
@@ -394,19 +508,36 @@ class SessionRegistry:
                     self._hold(link["writer"], link["request"], link["body"] or "")
                     db.execute("UPDATE link SET phase='running',body=NULL")
                 return None
-            if follow_up and in_flight and not expected and key.provider == "codex":
-                # A typed prompt can precede the expected Codex queue item.
+            if follow_up and in_flight and not expected:
+                # A human prompt can arrive before the expected queue or inbox item.
                 return None
             if not (
                 request
                 and (first or expected or (follow_up and phase in ("running", "done", "held")))
                 and (not row["busy"] or follow_up or phase == "steering")
             ):
-                self._suspend(
-                    label,
-                    "Unmatched task notification" if notification is not None else "Unexpected input",
-                )
+                if addressed and not expected:
+                    shape = "wrapped paste" if pasted is not None else "plain input"
+                    diagnostics.record(
+                        db,
+                        f"{label} · {phase} · {shape} · expected {len(link['body'])} chars, received {len(prompt)}",
+                    )
+                if not request:
+                    reason = "Missing turn ID"
+                elif notification is not None:
+                    reason = "Unmatched task notification"
+                elif expected and row["busy"]:
+                    reason = "Previous turn still active"
+                else:
+                    reason = "Input didn't match the current turn"
+                self._suspend(label, reason)
                 return None
+            if expected:
+                db.execute("UPDATE inboxes SET confirmed=1 WHERE label=?", (label,))
+                match = "legacy paste" if legacy and pasted is not None else "exact text"
+                diagnostics.record(db, f"{label} · Receipt matched · {match}")
+            elif first:
+                diagnostics.record(db, f"{label} · Started from {phase}")
             db.execute("UPDATE link SET phase='running',target=?,request=?,body=NULL", (label, request))
         return None
 
@@ -452,6 +583,7 @@ class SessionRegistry:
         # Only the agent with the active turn can hand off automatically.
         ready = db.execute("SELECT * FROM pending WHERE sender=?", (link["target"],)).fetchone()
         if ready:
+            diagnostics.record(db, f"{ready['sender']} · Turn complete")
             db.execute("DELETE FROM pending")
             db.execute(
                 "UPDATE link SET phase='done',request=?,body=?",
@@ -459,7 +591,7 @@ class SessionRegistry:
             )
 
     def finish(self, key: SessionKey, request, reply=None, *, background=(), closed=False):
-        """Ignore stale results and terminate a link on cancellation or incomplete output."""
+        """Ignore stale results and pause on interrupted or incomplete turns."""
         with self._db as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -482,7 +614,10 @@ class SessionRegistry:
             if isinstance(reply, str) and request:
                 self._complete(label, request, reply)
             elif closed:
-                db.execute("UPDATE link SET phase='stopped' WHERE ? IN (writer,reviewer)", (label,))
+                if db.execute(
+                    "UPDATE link SET phase='stopped' WHERE ? IN (writer,reviewer)", (label,)
+                ).rowcount:
+                    diagnostics.record(db, f"{label} · Session closed")
             elif (
                 request
                 and db.execute(
