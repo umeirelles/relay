@@ -27,9 +27,9 @@ Then run `brew update` and `brew upgrade umeirelles/tap/relay`.
 3. Use **↑/↓** to highlight a chat. Press **Enter** when ready to select
    the **reviewer**, then the **implementer**. Confirm with **y**.
 
-Start in either chat or use `--message` to prompt the reviewer. Relay adds
-no instructions and preserves permissions. After setup, two IDs skip the
-picker and confirmation.
+Start in either chat or use `--message` to prompt the reviewer. Relay forwards
+the entire final reply unchanged. After setup, two IDs skip the picker and
+confirmation.
 
 ```sh
 relay --reviewer codex --message "Plan the fix, ask Claude to implement it, then review."
@@ -60,8 +60,10 @@ which chat is active.
   type your first prompt directly in Codex. For ambiguous sessions, use
   separate `codex --no-daemon` processes.
 - **Claude** uses its [peer inbox](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket).
-  Check **Peer address** in `/status` and any approval prompt. Pausing cannot
-  recall a pending message. The [message format](https://github.com/anthropics/claude-code/issues/103048)
+  Claude Code labels incoming replies as messages from another Claude session,
+  even when Codex wrote them. It adds a notice explaining that peer messages
+  cannot approve permission prompts. Check **Peer address** in `/status`.
+  Pausing cannot recall a pending message. The [message format](https://github.com/anthropics/claude-code/issues/103048)
   is undocumented and may change.
 
 Run `relay log` in the same checkout for the last 200 local events,
